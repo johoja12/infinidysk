@@ -576,6 +576,88 @@ async fn discovery_binds_partial_imported_id_spans_and_infers_only_exact_single_
     assert_eq!(downloads.available_permits(), 8);
 }
 #[tokio::test]
+async fn geometry_can_finish_after_the_prefix_binding_deadline() {
+    use infinidysk_health::par2::{DiscoveryBudget, discover_with_spans};
+    let fixture = discovery_fixture(&[6]);
+    let slow_article = fixture.posts[0].ids[10].clone();
+    let source_spans = vec![fixture.posts[0].ids[3..8].to_vec()];
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    server.stall_article(&slow_article, 1, Duration::from_secs(2));
+    let budget = DiscoveryBudget {
+        binding_timeout: Duration::from_secs(1),
+        ..DiscoveryBudget::default()
+    };
+    let started = tokio::time::Instant::now();
+    discover_with_spans(
+        client,
+        fixture.posts,
+        Vec::new(),
+        source_spans,
+        budget,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("a slow data article is part of geometry, not prefix binding");
+    assert!(started.elapsed() > budget.binding_timeout);
+    assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn discovery_does_not_rescan_an_exact_trusted_post_before_repair() {
+    use infinidysk_health::par2::{ArticleOutcome, DiscoveryBudget, discover_with_geometry};
+    let fixture = discovery_fixture(&[6]);
+    let ids = &fixture.posts[0].ids;
+    let decoded = data(100_000);
+    let segments = Segments {
+        items: ids
+            .iter()
+            .zip(decoded.chunks(3000))
+            .map(|(id, bytes)| Segment {
+                id: id.clone(),
+                size: u32::try_from(bytes.len()).expect("article size"),
+                fallbacks: vec![],
+            })
+            .collect(),
+        sizes_trusted: true,
+        ..Segments::default()
+    };
+    assert_eq!(segments.items.len(), ids.len());
+    let spans = vec![ids[3..8].to_vec()];
+    let expected_requests = fixture
+        .posts
+        .iter()
+        .map(|post| post.ids.len())
+        .sum::<usize>()
+        - ids.len()
+        + (16 * 1024usize).div_ceil(3000);
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    let plan = discover_with_geometry(
+        client.clone(),
+        fixture.posts,
+        Vec::new(),
+        spans,
+        vec![segments],
+        DiscoveryBudget::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("verified archive binding");
+    assert_eq!(server.body_commands(), expected_requests);
+    assert!(matches!(
+        plan.execute_articles(client, CancellationToken::new())
+            .await,
+        Ok(ArticleOutcome::Repaired(_))
+    ));
+    assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
 async fn discovery_does_not_infer_proof_without_the_original_prefix() {
     use infinidysk_health::par2::{DiscoveryBudget, discover_with_spans};
     let fixture = discovery_fixture(&[1]);

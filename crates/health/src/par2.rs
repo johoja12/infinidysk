@@ -4,7 +4,9 @@
 mod articles;
 mod discovery;
 pub use articles::{ArticleOutcome, ArticleProof, VerifiedArticle};
-pub use discovery::{Anchor, DiscoveryBudget, Posted, discover, discover_with_spans};
+pub use discovery::{
+    Anchor, DiscoveryBudget, Posted, discover, discover_with_geometry, discover_with_spans,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -38,6 +40,10 @@ pub enum Error {
     Changed,
     #[error("PAR2 source discovery exceeded its time allowance")]
     DiscoveryTimeout,
+    #[error("PAR2 article geometry verification exceeded its time allowance")]
+    GeometryTimeout,
+    #[error("PAR2 repair exceeded the whole-attempt deadline")]
+    AttemptTimeout,
     #[error("PAR2 execution cancelled")]
     Cancelled,
     #[error("PAR2 CPU worker failed")]
