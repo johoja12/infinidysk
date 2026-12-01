@@ -21,6 +21,7 @@ pub(super) struct Input {
     pub nzb_hash: [u8; 32],
     pub posts: Vec<Posted>,
     pub anchors: Vec<Anchor>,
+    pub source_spans: Vec<Vec<String>>,
 }
 pub(super) async fn scope(db: &Db, id: ItemId) -> anyhow::Result<Option<Scope>> {
     let Some(item) = db.item(id).await? else {
@@ -137,11 +138,12 @@ pub(super) async fn input(db: &Db, scope: &Scope) -> anyhow::Result<Option<Input
             })
             .collect();
         let mut anchored = BTreeMap::new();
+        let mut source_spans = Vec::new();
         let mut add = |segments: &infinidysk_core::Segments,
                        proof: &Option<infinidysk_core::Par2Proof>|
          -> anyhow::Result<()> {
+            let damaged = !segments.missing.is_empty() || !segments.corrupt.is_empty();
             if let Some(proof) = proof {
-                let damaged = !segments.missing.is_empty() || !segments.corrupt.is_empty();
                 let ids: Vec<_> = segments
                     .items
                     .iter()
@@ -172,6 +174,17 @@ pub(super) async fn input(db: &Db, scope: &Scope) -> anyhow::Result<Option<Input
                         );
                     }
                 }
+            } else if damaged
+                && !segments.items.is_empty()
+                && segments.items.iter().all(|segment| !segment.id.is_empty())
+            {
+                source_spans.push(
+                    segments
+                        .items
+                        .iter()
+                        .map(|segment| segment.id.clone())
+                        .collect(),
+                );
             }
             Ok(())
         };
@@ -192,6 +205,7 @@ pub(super) async fn input(db: &Db, scope: &Scope) -> anyhow::Result<Option<Input
             nzb_hash: hash,
             posts,
             anchors,
+            source_spans,
         }))
     })
     .await

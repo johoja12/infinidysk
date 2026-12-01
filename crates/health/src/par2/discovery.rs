@@ -1,5 +1,6 @@
 //! Original-NZB source discovery. Names are only probe hints; imported proofs and
-//! exact article IDs bind damaged sources. Healthy additional sources need full MD5.
+//! exact article IDs bind damaged sources. A damaged span without an imported
+//! proof also needs a unique decoded length and prefix hash match.
 use super::{
     Budget, Error, MAX_ARTICLE, MAX_ARTICLES, MAX_PATCH, MAX_RECOVERY, MAX_RELEASE, Plan, Source,
 };
@@ -10,7 +11,11 @@ use infinidysk_par2::{
     repair::{MetadataReader, RecoverySet},
 };
 use md5::{Digest as _, Md5};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
 
 /// One original posted file. A hint can prioritize scanning but never bind a source.
@@ -232,11 +237,15 @@ fn compatible(first: &RecoverySet, next: &RecoverySet) -> bool {
                 && a.slices == b.slices
         })
 }
-fn preflight(posts: &[Posted], anchors: &[Anchor], budget: DiscoveryBudget) -> Result<(), Error> {
+fn preflight(
+    posts: &[Posted],
+    anchors: &[Anchor],
+    source_spans: &[Vec<String>],
+    budget: DiscoveryBudget,
+) -> Result<(), Error> {
     if posts.is_empty()
         || posts.len() > 512
-        || anchors.is_empty()
-        || anchors.len() > 64
+        || !(1..=64).contains(&(anchors.len() + source_spans.len()))
         || budget.requests == 0
         || budget.requests > MAX_ARTICLES
         || budget.read_bytes < MAX_ARTICLE as u64
@@ -262,19 +271,22 @@ fn preflight(posts: &[Posted], anchors: &[Anchor], budget: DiscoveryBudget) -> R
             }
         }
     }
-    for anchor in anchors {
-        if anchor.ids.is_empty() || !posts.iter().any(|p| contains(&p.ids, &anchor.ids)) {
+    for span in anchors.iter().map(|anchor| &anchor.ids).chain(source_spans) {
+        if span.is_empty() || !posts.iter().any(|post| contains(&post.ids, span)) {
             return Err(Error::Binding);
         }
         heap = heap
             .checked_add(
-                anchor.proof.slice_md5.capacity() * 16
-                    + anchor.proof.slice_crc32.capacity() * 4
-                    + anchor
-                        .ids
-                        .iter()
-                        .map(|id| id.capacity() + std::mem::size_of::<String>())
-                        .sum::<usize>(),
+                span.iter()
+                    .map(|id| id.capacity() + std::mem::size_of::<String>())
+                    .sum::<usize>(),
+            )
+            .ok_or(Error::Budget)?;
+    }
+    for anchor in anchors {
+        heap = heap
+            .checked_add(
+                anchor.proof.slice_md5.capacity() * 16 + anchor.proof.slice_crc32.capacity() * 4,
             )
             .ok_or(Error::Budget)?;
     }
@@ -293,20 +305,34 @@ pub async fn discover(
     budget: DiscoveryBudget,
     cancel: CancellationToken,
 ) -> Result<Plan, Error> {
+    discover_with_spans(client, posts, anchors, Vec::new(), budget, cancel).await
+}
+
+/// Bind damaged spans that lack an imported proof using a unique PAR2 length and
+/// prefix hash match from the exact original post. Repair still verifies all
+/// reconstructed bytes against PAR2 slice and whole-file hashes.
+pub async fn discover_with_spans(
+    client: Arc<Client>,
+    posts: Vec<Posted>,
+    anchors: Vec<Anchor>,
+    source_spans: Vec<Vec<String>>,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+) -> Result<Plan, Error> {
     let token = cancel.child_token();
     let _cancel = token.clone().drop_guard();
     tokio::time::timeout(Duration::from_secs(120), async move {
         let token_check = token.clone();
-        let (posts, anchors) = tokio::task::spawn_blocking(move || {
+        let (posts, anchors, source_spans) = tokio::task::spawn_blocking(move || {
             if token_check.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            preflight(&posts, &anchors, budget)?;
-            Ok::<_, Error>((posts, anchors))
+            preflight(&posts, &anchors, &source_spans, budget)?;
+            Ok::<_, Error>((posts, anchors, source_spans))
         })
         .await
         .map_err(|_| Error::Worker)??;
-        discover_inner(client, posts, anchors, budget, token).await
+        discover_inner(client, posts, anchors, source_spans, budget, token).await
     })
     .await
     .map_err(|_| Error::DiscoveryTimeout)?
@@ -315,11 +341,13 @@ async fn discover_inner(
     client: Arc<Client>,
     mut posts: Vec<Posted>,
     anchors: Vec<Anchor>,
+    source_spans: Vec<Vec<String>>,
     mut budget: DiscoveryBudget,
     cancel: CancellationToken,
 ) -> Result<Plan, Error> {
     posts.sort_by_key(|post| !post.recovery_hint);
     let anchors: Arc<[Anchor]> = anchors.into();
+    let require_unique_set = !source_spans.is_empty();
     let lane = Lane::default();
     let mut captures = Vec::with_capacity(posts.len());
     let mut chosen: Option<RecoverySet> = None;
@@ -394,7 +422,9 @@ async fn discover_inner(
                 && accepts(&set, &anchors_check)
             {
                 if let Some(old) = &chosen {
-                    if old.id() == set.id() && !compatible(old, &set) {
+                    if (old.id() == set.id() && !compatible(old, &set))
+                        || (require_unique_set && old.id() != set.id())
+                    {
                         return Err(Error::Binding);
                     }
                 } else {
@@ -438,14 +468,47 @@ async fn discover_inner(
     }
     let set = chosen.ok_or(Error::Binding)?;
     let token = cancel.clone();
-    tokio::task::spawn_blocking(move || bind(set, &captures, &anchors, budget, &token))
-        .await
-        .map_err(|_| Error::Worker)?
+    tokio::task::spawn_blocking(move || {
+        bind(set, &captures, &anchors, &source_spans, budget, &token)
+    })
+    .await
+    .map_err(|_| Error::Worker)?
 }
+
+fn bind_spans(
+    set: &RecoverySet,
+    captures: &[Captured],
+    source_spans: &[Vec<String>],
+) -> Result<BTreeMap<[u8; 16], usize>, Error> {
+    let mut bound = BTreeMap::new();
+    for span in source_spans {
+        // Preflight makes an article ID unique across all posts.
+        let (index, capture) = captures
+            .iter()
+            .enumerate()
+            .find(|(_, capture)| !capture.recovery && capture.matches(span))
+            .ok_or(Error::Binding)?;
+        let mut files = set.files().iter().filter(|file| {
+            file.length != 0
+                && capture.length == Some(file.length)
+                && capture.first == Some(file.hash_16k)
+        });
+        let file = files.next().ok_or(Error::Binding)?;
+        if files.next().is_some()
+            || capture.whole.is_some_and(|hash| hash != file.hash)
+            || bound.insert(file.id, index).is_some_and(|old| old != index)
+        {
+            return Err(Error::Binding);
+        }
+    }
+    Ok(bound)
+}
+
 fn bind(
     set: RecoverySet,
     captures: &[Captured],
     anchors: &[Anchor],
+    source_spans: &[Vec<String>],
     mut budget: DiscoveryBudget,
     cancel: &CancellationToken,
 ) -> Result<Plan, Error> {
@@ -454,6 +517,7 @@ fn bind(
     }
     let mut sources = Vec::with_capacity(set.files().len());
     let mut used = BTreeSet::new();
+    let span_bindings = bind_spans(&set, captures, source_spans)?;
     for file in set.files() {
         let proof = proof(&set, file)?;
         if file.length == 0 {
@@ -472,13 +536,20 @@ fn bind(
             .enumerate()
             .filter(|(index, capture)| {
                 !used.contains(index)
-                    && if anchored.is_empty() {
-                        capture.whole == Some(file.hash)
-                            && capture.first == Some(file.hash_16k)
-                            && capture.length == Some(file.length)
-                    } else {
-                        anchored.iter().all(|anchor| capture.matches(&anchor.ids))
-                            && capture.length.is_none_or(|n| n == file.length)
+                    && match span_bindings.get(&file.id) {
+                        Some(bound) => {
+                            index == bound
+                                && anchored.iter().all(|anchor| capture.matches(&anchor.ids))
+                        }
+                        None if anchored.is_empty() => {
+                            capture.whole == Some(file.hash)
+                                && capture.first == Some(file.hash_16k)
+                                && capture.length == Some(file.length)
+                        }
+                        None => {
+                            anchored.iter().all(|anchor| capture.matches(&anchor.ids))
+                                && capture.length.is_none_or(|n| n == file.length)
+                        }
                     }
             })
             .collect();

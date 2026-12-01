@@ -1157,7 +1157,7 @@ export function Settings() {
                       "Try PAR2 repair before replacement",
                       "health.par2.enabled",
                     )}
-                    hint="Repairs missing or corrupt articles from the original release when imported recovery proofs are available. Uses a separate background lane and yields to provider reads. Enabling for the first time requires a restart. Automatic replacement must also be enabled."
+                    hint="Tries to repair missing or corrupt articles using verified PAR2 data from the original NZB. Runs in the background and yields to playback. First-time activation requires a restart. Automatic replacement must also be enabled."
                     disabled={locked("health.par2.enabled")}
                     checked={draft.health.par2.enabled}
                     onChange={(enabled) =>
