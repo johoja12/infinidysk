@@ -4,7 +4,7 @@
 mod articles;
 mod discovery;
 pub use articles::{ArticleOutcome, ArticleProof, VerifiedArticle};
-pub use discovery::{Anchor, DiscoveryBudget, Posted, discover};
+pub use discovery::{Anchor, DiscoveryBudget, Posted, discover, discover_with_spans};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

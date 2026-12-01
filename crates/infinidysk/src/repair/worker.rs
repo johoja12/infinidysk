@@ -251,6 +251,7 @@ impl Worker {
                 && row.next_attempt > now
                 && data.faults == scope.faults
                 && data.policy == settings
+                && data.reason.as_deref() != Some("source has no imported PAR2 proof")
             {
                 return Ok(false);
             }
@@ -509,12 +510,12 @@ impl Worker {
                 )
                 .await;
         };
-        if input.anchors.is_empty() {
+        if input.anchors.is_empty() && input.source_spans.is_empty() {
             return self
                 .disposition(
                     &row,
                     "unsupported",
-                    "source has no imported PAR2 proof",
+                    "source has no verifiable article span for PAR2 repair",
                     now_ms() + settings.cooldown(),
                 )
                 .await;
@@ -522,10 +523,11 @@ impl Worker {
         let child = cancel.child_token();
         let _stop = child.clone().drop_guard();
         let run = async {
-            let plan = par2::discover(
+            let plan = par2::discover_with_spans(
                 self.client.clone(),
                 input.posts,
                 input.anchors,
+                input.source_spans,
                 settings.budget(),
                 child.clone(),
             )

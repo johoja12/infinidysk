@@ -52,6 +52,15 @@ fn file(name: &str) -> Vec<u8> {
     .expect("fixture")
 }
 async fn setup(settings: Settings, missing: bool, witness: Option<Arc<AtomicBool>>) -> Fixture {
+    setup_with_damage(settings, missing.then_some(1), true, witness).await
+}
+
+async fn setup_with_damage(
+    settings: Settings,
+    missing: Option<usize>,
+    imported_proof: bool,
+    witness: Option<Arc<AtomicBool>>,
+) -> Fixture {
     let path = std::env::temp_dir().join(format!("infinidysk-par2-worker-{}", Uuid::new_v4()));
     std::fs::create_dir(&path).expect("directory");
     let db = Db::connect(&format!("sqlite:{}", path.join("main.sqlite").display()))
@@ -80,13 +89,13 @@ async fn setup(settings: Settings, missing: bool, witness: Option<Arc<AtomicBool
                 })
                 .collect(),
             sizes_trusted: true,
-            missing: vec![1],
+            missing: vec![u32::try_from(missing.unwrap_or(1)).expect("damage index")],
             corrupt: vec![],
         };
         if index == 0 {
             target = Some(FileMeta::Nzb(NzbFile {
                 segments,
-                proof: Some(Par2Proof {
+                proof: imported_proof.then(|| Par2Proof {
                     file_length: desc.length,
                     file_md5: desc.hash,
                     md5_16k: desc.hash_16k,
@@ -107,7 +116,7 @@ async fn setup(settings: Settings, missing: bool, witness: Option<Arc<AtomicBool
             pieces
                 .into_iter()
                 .enumerate()
-                .filter(|(i, _)| !missing || index != 0 || *i != 1)
+                .filter(|(i, _)| index != 0 || Some(*i) != missing)
                 .map(|(_, part)| part),
         );
     }
@@ -277,6 +286,79 @@ impl Fixture {
         std::fs::remove_dir_all(path).expect("cleanup");
     }
 }
+
+#[tokio::test]
+async fn repairs_an_existing_file_without_an_imported_proof() {
+    let fixture = setup_with_damage(
+        Settings {
+            enabled: true,
+            ..Settings::default()
+        },
+        Some(6),
+        false,
+        None,
+    )
+    .await;
+    fixture
+        .health
+        .report(fixture.item.id, &[6], &[])
+        .await
+        .expect("playback fault");
+
+    let row = fixture
+        .db
+        .repair_attempts(1)
+        .await
+        .expect("attempt")
+        .remove(0);
+    let mut payload: serde_json::Value = serde_json::from_str(&row.payload).expect("payload");
+    payload["reason"] = serde_json::json!("source has no imported PAR2 proof");
+    let now = infinidysk_db::now_ms();
+    assert!(
+        fixture
+            .db
+            .update_repair_attempt(
+                &row,
+                "unsupported",
+                row.priority,
+                now + 60_000,
+                now,
+                &payload.to_string()
+            )
+            .await
+            .expect("old unsupported attempt")
+    );
+    let writing = fixture.db.write_permit().await;
+    assert!(
+        fixture
+            .worker
+            .offer(fixture.item.id, fixture.settings)
+            .await
+            .expect("requeue old attempt")
+    );
+    drop(writing);
+    assert!(
+        fixture
+            .worker
+            .tick(fixture.settings, CancellationToken::new())
+            .await
+            .expect("repair")
+    );
+    let jobs = fixture.worker.status().await.expect("outcome");
+    assert_eq!(jobs[0].state, "repaired");
+    assert!(jobs[0].patch_articles > 0);
+    assert!(fixture.health.step().await.expect("health readback"));
+    let (item, health) = fixture
+        .db
+        .health(fixture.item.id)
+        .await
+        .expect("health")
+        .expect("file");
+    assert_eq!(item.meta_blob, fixture.item.meta_blob);
+    assert_eq!(health.state, HealthState::Healthy);
+    fixture.cleanup();
+}
+
 #[tokio::test]
 async fn playback_damage_is_repaired_and_verified_before_replacement_and_seeks_use_shared_bytes() {
     let fixture = setup(

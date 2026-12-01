@@ -576,6 +576,72 @@ async fn discovery_binds_partial_imported_id_spans_and_infers_only_exact_single_
     assert_eq!(downloads.available_permits(), 8);
 }
 #[tokio::test]
+async fn discovery_does_not_infer_proof_without_the_original_prefix() {
+    use infinidysk_health::par2::{DiscoveryBudget, discover_with_spans};
+    let fixture = discovery_fixture(&[1]);
+    let source_spans = vec![fixture.posts[0].ids[3..5].to_vec()];
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    assert!(matches!(
+        discover_with_spans(
+            client,
+            fixture.posts,
+            Vec::new(),
+            source_spans,
+            DiscoveryBudget::default(),
+            CancellationToken::new(),
+        )
+        .await,
+        Err(Error::Binding)
+    ));
+    assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn discovery_rejects_two_damaged_posts_matching_the_same_par2_file() {
+    use infinidysk_health::par2::{DiscoveryBudget, Posted, discover_with_spans};
+    let mut fixture = discovery_fixture(&[6]);
+    let duplicate = post("duplicate", "fixture.bin", &data(100_000), 3000);
+    let duplicate_ids: Vec<_> = duplicate
+        .iter()
+        .map(|article| article.message_id.clone())
+        .collect();
+    let source_spans = vec![
+        fixture.posts[0].ids[3..8].to_vec(),
+        duplicate_ids[3..8].to_vec(),
+    ];
+    fixture.posts.push(Posted {
+        ids: duplicate_ids,
+        recovery_hint: false,
+    });
+    fixture.articles.extend(
+        duplicate
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, article)| (index != 6).then_some(article)),
+    );
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    assert!(matches!(
+        discover_with_spans(
+            client,
+            fixture.posts,
+            Vec::new(),
+            source_spans,
+            DiscoveryBudget::default(),
+            CancellationToken::new(),
+        )
+        .await,
+        Err(Error::Binding)
+    ));
+    assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
 async fn discovery_refuses_consecutive_unknown_ranges_instead_of_dividing_them() {
     use infinidysk_health::par2::{DiscoveryBudget, discover};
     let fixture = discovery_fixture(&[1, 2]);
