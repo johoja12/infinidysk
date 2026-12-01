@@ -22,6 +22,7 @@ pub(super) struct Input {
     pub posts: Vec<Posted>,
     pub anchors: Vec<Anchor>,
     pub source_spans: Vec<Vec<String>>,
+    pub trusted: Vec<infinidysk_core::Segments>,
 }
 pub(super) async fn scope(db: &Db, id: ItemId) -> anyhow::Result<Option<Scope>> {
     let Some(item) = db.item(id).await? else {
@@ -139,8 +140,10 @@ pub(super) async fn input(db: &Db, scope: &Scope) -> anyhow::Result<Option<Input
             .collect();
         let mut anchored = BTreeMap::new();
         let mut source_spans = Vec::new();
+        let mut trusted = Vec::new();
         let mut add = |segments: &infinidysk_core::Segments,
-                       proof: &Option<infinidysk_core::Par2Proof>|
+                       proof: &Option<infinidysk_core::Par2Proof>,
+                       offset: u64|
          -> anyhow::Result<()> {
             let damaged = !segments.missing.is_empty() || !segments.corrupt.is_empty();
             if let Some(proof) = proof {
@@ -185,14 +188,30 @@ pub(super) async fn input(db: &Db, scope: &Scope) -> anyhow::Result<Option<Input
                         .map(|segment| segment.id.clone())
                         .collect(),
                 );
+                if offset == 0 && segments.sizes_trusted {
+                    trusted.push(infinidysk_core::Segments {
+                        items: segments
+                            .items
+                            .iter()
+                            .map(|segment| infinidysk_core::Segment {
+                                id: segment.id.clone(),
+                                size: segment.size,
+                                fallbacks: Vec::new(),
+                            })
+                            .collect(),
+                        sizes_trusted: true,
+                        missing: Vec::new(),
+                        corrupt: Vec::new(),
+                    });
+                }
             }
             Ok(())
         };
         match &meta {
-            FileMeta::Nzb(file) => add(&file.segments, &file.proof)?,
+            FileMeta::Nzb(file) => add(&file.segments, &file.proof, 0)?,
             FileMeta::Multipart(file) => {
                 for part in &file.parts {
-                    add(&part.segments, &part.proof)?;
+                    add(&part.segments, &part.proof, part.offset)?;
                 }
             }
         }
@@ -206,6 +225,7 @@ pub(super) async fn input(db: &Db, scope: &Scope) -> anyhow::Result<Option<Input
             posts,
             anchors,
             source_spans,
+            trusted,
         }))
     })
     .await

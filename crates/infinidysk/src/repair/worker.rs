@@ -523,11 +523,12 @@ impl Worker {
         let child = cancel.child_token();
         let _stop = child.clone().drop_guard();
         let run = async {
-            let plan = par2::discover_with_spans(
+            let plan = par2::discover_with_geometry(
                 self.client.clone(),
                 input.posts,
                 input.anchors,
                 input.source_spans,
+                input.trusted,
                 settings.budget(),
                 child.clone(),
             )
@@ -538,7 +539,7 @@ impl Worker {
         let result = tokio::select! {
             ()=cancel.cancelled()=>return Ok(false),
             ()=async {loop {tokio::time::sleep(Duration::from_millis(100)).await;if self.busy(){break;}}}=>{child.cancel();Err(par2::Error::Cancelled)},
-            result=tokio::time::timeout(Duration::from_mins(30),run)=>result.unwrap_or(Err(par2::Error::DiscoveryTimeout)),
+            result=tokio::time::timeout(Duration::from_mins(30),run)=>result.unwrap_or(Err(par2::Error::AttemptTimeout)),
         };
         match result {
             Ok(ArticleOutcome::Healthy) => {
@@ -687,11 +688,21 @@ impl Worker {
                 )
                 .await
             }
-            Err(_) => {
+            Err(error) => {
+                let reason = match error {
+                    par2::Error::DiscoveryTimeout => {
+                        "PAR2 metadata and prefix binding timed out; retry retained"
+                    }
+                    par2::Error::GeometryTimeout => {
+                        "PAR2 article geometry verification timed out; retry retained"
+                    }
+                    par2::Error::AttemptTimeout => "Whole PAR2 attempt timed out; retry retained",
+                    _ => "provider or execution unavailable; urgency retained",
+                };
                 self.disposition(
                     &row,
                     "deferred",
-                    "provider or execution unavailable; urgency retained",
+                    reason,
                     now_ms()
                         + if row.priority == 0 {
                             300 * SECOND
