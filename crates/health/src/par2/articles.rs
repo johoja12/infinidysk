@@ -47,7 +47,7 @@ impl Plan {
     /// Reconstruct, prove every recoverable file, then assemble complete affected
     /// articles under the same request/read allowance. This does not publish them.
     pub async fn execute_articles(
-        self,
+        mut self,
         client: Arc<Client>,
         cancel: CancellationToken,
     ) -> Result<ArticleOutcome, Error> {

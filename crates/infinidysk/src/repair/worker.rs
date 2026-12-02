@@ -523,14 +523,23 @@ impl Worker {
         let child = cancel.child_token();
         let _stop = child.clone().drop_guard();
         let run = async {
-            let plan = par2::discover_with_geometry(
+            let store = Arc::clone(&self.store);
+            let (scratch, available) = tokio::task::spawn_blocking(move || store.attempt_file())
+                .await
+                .map_err(|_| par2::Error::Worker)?
+                .map_err(|error| par2::Error::Scratch(std::io::Error::other(error)))?;
+            let plan = par2::discover_buffered(
                 self.client.clone(),
-                input.posts,
-                input.anchors,
-                input.source_spans,
-                input.trusted,
+                par2::DiscoveryInput {
+                    posts: input.posts,
+                    anchors: input.anchors,
+                    source_spans: input.source_spans,
+                    trusted: input.trusted,
+                },
                 settings.budget(),
                 child.clone(),
+                scratch,
+                available,
             )
             .await?;
             plan.execute_articles(self.client.clone(), child.clone())
@@ -697,6 +706,10 @@ impl Worker {
                         "PAR2 article geometry verification timed out; retry retained"
                     }
                     par2::Error::AttemptTimeout => "Whole PAR2 attempt timed out; retry retained",
+                    par2::Error::Scratch(_) | par2::Error::ScratchCapacity => {
+                        "Temporary PAR2 storage unavailable; retry retained"
+                    }
+
                     _ => "provider or execution unavailable; urgency retained",
                 };
                 self.disposition(

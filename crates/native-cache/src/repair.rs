@@ -195,6 +195,38 @@ pub struct Store {
     publication_gate: OnceLock<Arc<tokio::sync::RwLock<()>>>,
 }
 impl Store {
+    /// Open private working storage on the validated repair volume. The file
+    /// has no directory entry while it contains data and never joins the ledger.
+    pub fn attempt_file(&self) -> Result<(File, u64), Error> {
+        self.root.validate()?;
+        let dir = &self.root.dir;
+        let fs = nix::sys::statvfs::fstatvfs(dir)?;
+        let available = crate::filesystem::bytes(fs.blocks_available(), fs.fragment_size())
+            .saturating_sub(MAX_BATCH as u64);
+        if available == 0 {
+            return Err(Error::Budget);
+        }
+        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        #[cfg(target_os = "linux")]
+        if let Ok(file) = openat(
+            dir,
+            ".",
+            OFlag::O_TMPFILE | OFlag::O_RDWR | OFlag::O_CLOEXEC,
+            mode,
+        ) {
+            return Ok((File::from(file), available));
+        }
+        let name = format!(".repair-attempt-{}", Uuid::new_v4());
+        let file = openat(
+            dir,
+            name.as_str(),
+            OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            mode,
+        )?;
+        unlinkat(dir, name.as_str(), UnlinkatFlags::NoRemoveDir)?;
+        Ok((File::from(file), available))
+    }
+
     /// Opens the same local metadata directory used by the final-media cache. This
     /// ledger is independent of whether final-media payload retention is enabled.
     pub async fn open(path: &Path) -> Result<Arc<Self>, Error> {

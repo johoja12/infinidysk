@@ -2,7 +2,8 @@
 //! exact article IDs bind damaged sources. A damaged span without an imported
 //! proof also needs a unique decoded length and prefix hash match.
 use super::{
-    Budget, Error, MAX_ARTICLE, MAX_ARTICLES, MAX_PATCH, MAX_RECOVERY, MAX_RELEASE, Plan, Source,
+    Budget, Error, MAX_ARTICLE, MAX_ARTICLES, MAX_PATCH, MAX_RECOVERY, MAX_RELEASE, Plan, Scratch,
+    Source,
 };
 use futures_util::{StreamExt as _, stream};
 use infinidysk_core::{Par2Proof, Segment, Segments};
@@ -294,7 +295,8 @@ fn preflight(
     source_spans: &[Vec<String>],
     trusted: &[Segments],
     budget: DiscoveryBudget,
-) -> Result<(), Error> {
+    buffered: bool,
+) -> Result<usize, Error> {
     if posts.is_empty()
         || posts.len() > 512
         || !(1..=64).contains(&(anchors.len() + source_spans.len()))
@@ -308,6 +310,7 @@ fn preflight(
     }
     let mut ids = BTreeSet::new();
     let mut heap = 3 * MAX_ARTICLE + (16 << 20);
+    let mut scratch_memory = 0usize;
     for post in posts {
         if post.ids.is_empty() {
             return Err(Error::Binding);
@@ -320,7 +323,14 @@ fn preflight(
             heap = heap
                 .checked_add(3 * (id.capacity() + std::mem::size_of::<String>()) + 128)
                 .ok_or(Error::Budget)?;
-            if ids.len() > MAX_ARTICLES || heap > budget.execution.reconstruction.memory {
+            if buffered {
+                scratch_memory = scratch_memory
+                    .checked_add(Scratch::index_cost(id))
+                    .ok_or(Error::Budget)?;
+            }
+            if ids.len() > MAX_ARTICLES
+                || heap.saturating_add(scratch_memory) > budget.execution.reconstruction.memory
+            {
                 return Err(Error::Budget);
             }
         }
@@ -365,10 +375,10 @@ fn preflight(
             )
             .ok_or(Error::Budget)?;
     }
-    if heap > budget.execution.reconstruction.memory {
+    if heap.saturating_add(scratch_memory) > budget.execution.reconstruction.memory {
         return Err(Error::Budget);
     }
-    Ok(())
+    Ok(scratch_memory)
 }
 /// Discover original-NZB ranges and bind a repair plan without mutating health,
 /// storage or Arr. Prefix binding and full geometry validation have independent
@@ -408,13 +418,68 @@ pub async fn discover_with_spans(
 /// prefix agree. Execution still checks all provider responses against it.
 pub async fn discover_with_geometry(
     client: Arc<Client>,
-    mut posts: Vec<Posted>,
+    posts: Vec<Posted>,
     anchors: Vec<Anchor>,
     source_spans: Vec<Vec<String>>,
     trusted: Vec<Segments>,
     budget: DiscoveryBudget,
     cancel: CancellationToken,
 ) -> Result<Plan, Error> {
+    discover_plan(
+        client,
+        DiscoveryInput {
+            posts,
+            anchors,
+            source_spans,
+            trusted,
+        },
+        budget,
+        cancel,
+        None,
+    )
+    .await
+}
+
+pub struct DiscoveryInput {
+    pub posts: Vec<Posted>,
+    pub anchors: Vec<Anchor>,
+    pub source_spans: Vec<Vec<String>>,
+    pub trusted: Vec<Segments>,
+}
+
+/// Keep checked BODYs across discovery and execution in one anonymous local
+/// file. Only the returned verified article proof can authorize publication.
+pub async fn discover_buffered(
+    client: Arc<Client>,
+    input: DiscoveryInput,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+    file: std::fs::File,
+    available_bytes: u64,
+) -> Result<Plan, Error> {
+    discover_plan(
+        client,
+        input,
+        budget,
+        cancel,
+        Some(Scratch::new(file, available_bytes)),
+    )
+    .await
+}
+
+async fn discover_plan(
+    client: Arc<Client>,
+    input: DiscoveryInput,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+    scratch: Option<Scratch>,
+) -> Result<Plan, Error> {
+    let DiscoveryInput {
+        mut posts,
+        anchors,
+        source_spans,
+        trusted,
+    } = input;
     let token = cancel.child_token();
     let _cancel = token.clone().drop_guard();
     let mut reads = DiscoveryReads {
@@ -422,20 +487,25 @@ pub async fn discover_with_geometry(
         lane: Lane::default(),
         budget,
         cancel: token.clone(),
+        scratch,
     };
     let (mut recovery, mut captures, pending, anchors, source_spans, trusted) =
         tokio::time::timeout(budget.binding_timeout, async {
             let token_check = token.clone();
-            let (posts, anchors, source_spans, trusted) = tokio::task::spawn_blocking(move || {
-                if token_check.is_cancelled() {
-                    return Err(Error::Cancelled);
-                }
-                preflight(&posts, &anchors, &source_spans, &trusted, budget)?;
-                posts.sort_by_key(|post| !post.recovery_hint);
-                Ok::<_, Error>((posts, anchors, source_spans, trusted))
-            })
-            .await
-            .map_err(|_| Error::Worker)??;
+            let buffered = reads.scratch.is_some();
+            let (posts, anchors, source_spans, trusted, scratch_memory) =
+                tokio::task::spawn_blocking(move || {
+                    if token_check.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let scratch_memory =
+                        preflight(&posts, &anchors, &source_spans, &trusted, budget, buffered)?;
+                    posts.sort_by_key(|post| !post.recovery_hint);
+                    Ok::<_, Error>((posts, anchors, source_spans, trusted, scratch_memory))
+                })
+                .await
+                .map_err(|_| Error::Worker)??;
+            reads.budget.execution.reconstruction.memory -= scratch_memory;
             let anchors: Arc<[Anchor]> = anchors.into();
             let mut recovery = RecoveryDiscovery::default();
             let mut captures = Vec::new();
@@ -491,17 +561,23 @@ pub async fn discover_with_geometry(
                     .map(|segment| &segment.id)
                     .eq(&post.ids)
             });
-            if next < post.ids.len()
-                && let Some(geometry) = exact
-                && recovery
-                    .set
-                    .as_ref()
-                    .is_some_and(|set| match_prefix(set, probe.length, probe.prefix_hash()).is_ok())
+            let geometry = exact.filter(|geometry| {
+                next < post.ids.len()
+                    && recovery.set.as_ref().is_some_and(|set| {
+                        match_prefix(set, probe.length, probe.prefix_hash()).is_ok()
+                    })
+                    && contains_verified_geometry(&probe, geometry, &source_spans, &post.ids)
+            });
+            // When staging bodies, fetch unprobed articles in geometry's bounded
+            // batch instead of leaving serial cache misses for slice inspection.
+            if reads.scratch.is_some() || geometry.is_none() {
+                probe = reads.scan(&post, next..post.ids.len(), probe).await?;
+            }
+            if probe.reader.is_none()
+                && let Some(geometry) = geometry
                 && contains_verified_geometry(&probe, geometry, &source_spans, &post.ids)
             {
                 probe.use_geometry(geometry);
-            } else {
-                probe = reads.scan(&post, next..post.ids.len(), probe).await?;
             }
             if probe.reader.is_some() {
                 captures.push(
@@ -525,11 +601,13 @@ pub async fn discover_with_geometry(
         }
         let set = recovery.set.ok_or(Error::Binding)?;
         let budget = reads.budget;
-        tokio::task::spawn_blocking(move || {
+        let mut plan = tokio::task::spawn_blocking(move || {
             bind(set, &captures, &anchors, &source_spans, budget, &token)
         })
         .await
-        .map_err(|_| Error::Worker)?
+        .map_err(|_| Error::Worker)??;
+        plan.scratch = reads.scratch;
+        Ok(plan)
     })
     .await
     .map_err(|_| Error::GeometryTimeout)?
@@ -591,6 +669,7 @@ struct DiscoveryReads {
     lane: Lane,
     budget: DiscoveryBudget,
     cancel: CancellationToken,
+    scratch: Option<Scratch>,
 }
 
 impl DiscoveryReads {
@@ -629,22 +708,29 @@ impl DiscoveryReads {
                     Ok(body) => {
                         let stop = self.cancel.clone();
                         let body_len = body.data.len() as u64;
-                        probe = tokio::task::spawn_blocking(move || {
+                        let (updated, body) = tokio::task::spawn_blocking(move || {
                             probe.push(index, &body, &stop)?;
-                            Ok::<_, Error>(probe)
+                            Ok::<_, Error>((probe, body))
                         })
                         .await
                         .map_err(|_| Error::Worker)??;
+                        probe = updated;
+                        if let Some(scratch) = &mut self.scratch {
+                            scratch.record(&post.ids[index], Some(&body)).await?;
+                        }
                         self.budget.read_bytes += MAX_ARTICLE as u64 - body_len;
                     }
-                    Err(infinidysk_nntp::Error::NotFound) => {
-                        self.budget.read_bytes += MAX_ARTICLE as u64;
-                        probe.complete = false;
-                    }
                     Err(
-                        infinidysk_nntp::Error::CrcMismatch { .. }
-                        | infinidysk_nntp::Error::Yenc(_),
+                        error @ (infinidysk_nntp::Error::NotFound
+                        | infinidysk_nntp::Error::CrcMismatch { .. }
+                        | infinidysk_nntp::Error::Yenc(_)),
                     ) => {
+                        if matches!(error, infinidysk_nntp::Error::NotFound) {
+                            self.budget.read_bytes += MAX_ARTICLE as u64;
+                        }
+                        if let Some(scratch) = &mut self.scratch {
+                            scratch.record(&post.ids[index], None).await?;
+                        }
                         probe.complete = false;
                     }
                     Err(error) => return Err(Error::Provider(error)),
