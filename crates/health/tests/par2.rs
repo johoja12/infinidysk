@@ -1005,3 +1005,74 @@ async fn discovery_preserves_nonuniform_article_ranges_instead_of_assuming_a_chu
     }
     assert!(restored_missing);
 }
+
+#[tokio::test]
+async fn buffered_repair_reads_each_posted_article_once_and_recovers_the_original_bytes() {
+    use infinidysk_health::par2::{
+        ArticleOutcome, DiscoveryBudget, DiscoveryInput, discover_buffered,
+    };
+
+    let fixture = discovery_fixture(&[6]);
+    let requests = fixture
+        .posts
+        .iter()
+        .map(|post| post.ids.len())
+        .sum::<usize>();
+    let source_spans = vec![fixture.posts[0].ids[3..8].to_vec()];
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    let path = std::env::temp_dir().join(format!("par2-buffer-test-{}", uuid::Uuid::new_v4()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("temporary file");
+    std::fs::remove_file(&path).expect("unlink temporary file");
+
+    let plan = discover_buffered(
+        client.clone(),
+        DiscoveryInput {
+            posts: fixture.posts,
+            anchors: Vec::new(),
+            source_spans,
+            trusted: Vec::new(),
+        },
+        DiscoveryBudget {
+            requests: requests + 1,
+            ..DiscoveryBudget::default()
+        },
+        CancellationToken::new(),
+        file,
+        2_000_000,
+    )
+    .await
+    .expect("checked article snapshot");
+    assert_eq!(server.body_commands(), requests);
+
+    let ArticleOutcome::Repaired(articles) = plan
+        .execute_articles(client, CancellationToken::new())
+        .await
+        .expect("repair within the original request allowance")
+    else {
+        panic!("repair expected");
+    };
+    assert!(!articles.is_empty());
+    for article in articles {
+        let (_, body, _) = article.into_parts();
+        let original = data(usize::try_from(body.file_size).expect("size"));
+        let offset = usize::try_from(body.offset).expect("offset");
+        assert_eq!(
+            body.data.as_ref(),
+            &original[offset..offset + body.data.len()]
+        );
+    }
+    assert_eq!(
+        server.body_commands(),
+        requests,
+        "verification used the snapshot"
+    );
+    assert_eq!(downloads.available_permits(), 8);
+}
