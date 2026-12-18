@@ -1110,6 +1110,10 @@ source window is bounded separately from each cache block's verification and com
 
 ### Health repair evidence
 
+Show local PAR2 repairs in collapsed rows grouped by state and reason. Show counts
+and reveal source links, retry eligibility, and repair details on expansion. Label
+the latest 128 repair records when the API limit is reached.
+
 Group repairs carried over from 1.x by status, with unresolved records first. Show
 record counts in collapsed rows and reveal evidence IDs, source IDs and check
 times on expansion. Label the latest 128 records when the API limit is reached.

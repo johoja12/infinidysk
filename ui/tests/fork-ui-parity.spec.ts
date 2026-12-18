@@ -22,6 +22,22 @@ test("imported repair evidence is grouped by status and collapsed", async ({ pag
   await expect(table).toHaveCount(0);
 });
 
+test("local PAR2 repair groups repeated reasons and shows retry eligibility on expansion", async ({ page }) => {
+  await page.goto(`${fixture("par2-attempts")}&entry=/local-par2`);
+  await expect(page.getByText("Showing the latest 128 repair records")).toBeVisible();
+  const groups = page.locator("section summary");
+  await expect(groups).toHaveCount(3);
+  await expect(groups.first()).toContainText("Running");
+  const timeouts = groups.filter({ hasText: "PAR2 metadata and prefix binding timed out" });
+  await expect(timeouts).toContainText("126 records");
+  await expect(page.getByRole("link", { name: /Open source/ })).toHaveCount(0);
+  await timeouts.focus();
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("link", { name: /Open source/ })).toHaveCount(126);
+  await expect(page.getByText("Eligible for retry").first()).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
 test("fork feature navigation is visible", async ({ page }) => {
   await page.goto(fixture("nav"));
   for (const label of ["Native Cache", "Library", "Smart Prefetch"])

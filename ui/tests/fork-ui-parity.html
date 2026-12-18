@@ -804,6 +804,24 @@
       if (path === "/api/v1/prefetch/pause") return respond(null);
       if (path === "/api/v1/queue" || path === "/api/v1/health/summary")
         return respond([]);
+      if (path === "/api/v1/health/par2") {
+        const attempt = {
+          item: id,
+          state: "deferred",
+          urgent: false,
+          reason: "PAR2 metadata and prefix binding timed out; retry retained",
+          updated_at: 1700000000000,
+          next_attempt: 1700000900000,
+          attempts: 25,
+          patch_articles: 0,
+          patch_bytes: 0,
+        };
+        return respond([
+          ...Array.from({ length: 126 }, (_, i) => ({ ...attempt, id: fixtureId(i) })),
+          { ...attempt, id: fixtureId(126), reason: "repair yielded to foreground work" },
+          { ...attempt, id: fixtureId(127), state: "running", reason: null },
+        ]);
+      }
       if (path === "/api/v1/health/legacy-repairs") {
         const record = {
           item_id: null,
@@ -832,6 +850,7 @@
       { Nav },
       { NativeCachePanel },
       { LegacyRepairs },
+      { Par2Attempts },
     ] = await Promise.all([
       import("/src/pages/smart-prefetch.tsx"),
       import("/src/pages/cache-page.tsx"),
@@ -839,6 +858,7 @@
       import("/src/layout.tsx"),
       import("/src/pages/native-cache.tsx"),
       import("/src/pages/legacy-repairs.tsx"),
+      import("/src/pages/par2-attempts.tsx"),
     ]);
     const screen =
       new URL(location.href).searchParams.get("screen") ?? "settings";
@@ -896,6 +916,7 @@
         },
         { path: "/library", element: React.createElement(LibraryPage) },
         { path: "/health", element: React.createElement(LegacyRepairs) },
+        { path: "/local-par2", element: React.createElement(Par2Attempts) },
         { path: "*", element: React.createElement(FileDetailsProvider, null, React.createElement(component)) },
       ],
       {
