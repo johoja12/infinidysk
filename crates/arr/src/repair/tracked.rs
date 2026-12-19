@@ -9,6 +9,7 @@ use std::{
     future::Future,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+const MUTATION_OBSERVATION_MS: i64 = 5 * 60 * 1000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegrabStage {
@@ -45,6 +46,12 @@ pub struct Regrab {
     wait_until: i64,
     #[serde(default)]
     search_since: Option<i64>,
+    #[serde(default)]
+    delete_retry_after: i64,
+    #[serde(default)]
+    delete_retried: bool,
+    #[serde(default)]
+    blocklist_unconfirmed: bool,
 }
 impl Regrab {
     pub fn new(owner: &Owner) -> Self {
@@ -56,6 +63,9 @@ impl Regrab {
             before_command: 0,
             wait_until: 0,
             search_since: None,
+            delete_retry_after: 0,
+            delete_retried: false,
+            blocklist_unconfirmed: false,
         }
     }
     pub fn terminal(&self) -> bool {
@@ -63,6 +73,9 @@ impl Regrab {
     }
     pub fn searches(&self) -> (&'static str, &[i64]) {
         self.owner.searches()
+    }
+    pub fn requires_release_rejection(&self) -> bool {
+        self.stage == RegrabStage::Blocklisted && self.blocklist_unconfirmed
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -393,6 +406,7 @@ where
                         // Delete the broken file before any blocklist or search can
                         // trigger an import that the Arr would reject against it.
                         next.stage = RegrabStage::DeletePending;
+                        next.delete_retry_after = now().saturating_add(MUTATION_OBSERVATION_MS);
                         save(progress, next, &checkpoint).await?;
                         delete_owner_file(&s, &progress.owner).await?;
                     }
@@ -400,9 +414,17 @@ where
             }
             RegrabStage::DeletePending => match target(&s, &progress.owner).await? {
                 Target::Same => {
-                    return Err(Error::Uncertain(
-                        "deletion outcome is unknown; original target still visible",
-                    ));
+                    if progress.delete_retried || now() < progress.delete_retry_after {
+                        return Err(Error::Uncertain(
+                            "deletion outcome is unknown; original target still visible",
+                        ));
+                    }
+                    // The same owner still points to the same file id and path.
+                    library_authority(&s, &progress.owner).await?;
+                    let mut next = progress.clone();
+                    next.delete_retried = true;
+                    save(progress, next, &checkpoint).await?;
+                    delete_owner_file(&s, &progress.owner).await?;
                 }
                 Target::Replaced => {
                     let mut next = progress.clone();
@@ -472,8 +494,10 @@ where
                                     .max()
                                     .unwrap_or(0),
                             );
-                            next.wait_until = now()
-                                .saturating_add(wait.as_millis().try_into().unwrap_or(i64::MAX));
+                            next.wait_until = now().saturating_add(
+                                MUTATION_OBSERVATION_MS
+                                    .max(wait.as_millis().try_into().unwrap_or(i64::MAX)),
+                            );
                             library_authority(&s, &progress.owner).await?;
                             save(progress, next, &checkpoint).await?;
                             send(
@@ -509,12 +533,22 @@ where
                 let Some(job) = progress.owner.download_id() else {
                     return Err(Error::Unexpected("blocklist journal lacks provenance"));
                 };
-                if !blocklist_observed(&s, job).await? {
-                    return Err(Error::Uncertain(
-                        "blocklist outcome is unknown; awaiting observation",
-                    ));
-                }
                 let mut next = progress.clone();
+                if !blocklist_observed(&s, job).await? {
+                    if detached
+                        || now() < progress.wait_until
+                        || target(&s, &progress.owner).await? != Target::Gone
+                    {
+                        return Err(Error::Uncertain(
+                            "blocklist outcome is unknown; awaiting observation",
+                        ));
+                    }
+                    tracing::warn!(
+                        reason = "Arr did not confirm the failed download",
+                        "continuing replacement without replaying the blocklist"
+                    );
+                    next.blocklist_unconfirmed = true;
+                }
                 next.stage = RegrabStage::Blocklisted;
                 save(progress, next, &checkpoint).await?;
             }
@@ -526,9 +560,9 @@ where
                         save(progress, next, &checkpoint).await?;
                         return Ok(());
                     }
-                    Target::Same if detached => {
+                    Target::Same if detached || progress.blocklist_unconfirmed => {
                         return Err(Error::Unexpected(
-                            "detached regrab original file is still visible",
+                            "deleted target reappeared; review before further mutation",
                         ));
                     }
                     Target::Same => {
@@ -536,6 +570,7 @@ where
                         // deletion before any search observation.
                         let mut next = progress.clone();
                         next.stage = RegrabStage::DeletePending;
+                        next.delete_retry_after = now().saturating_add(MUTATION_OBSERVATION_MS);
                         if next.search_since.is_none() {
                             next.search_since = Some(i64::MAX);
                         }

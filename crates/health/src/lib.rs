@@ -547,7 +547,10 @@ impl Health {
         .pop();
         let urgent = if let Some((item, status)) = &primary {
             status.recheck != Recheck::None
-                || matches!(status.state, HealthState::Repairing | HealthState::Hidden)
+                || matches!(
+                    status.state,
+                    HealthState::Suspect | HealthState::Repairing | HealthState::Hidden
+                )
                 // Playback confirmation remains urgent after its first recheck is consumed.
                 || self.db.health_is_urgent(item.id).await?
         } else {
@@ -1465,8 +1468,19 @@ impl Health {
                     next_check: Some(now + MINUTE_MS),
                     ..status
                 };
-                self.record(item, HealthResult::Inconclusive, Repair::None, message)
-                    .await?;
+                if self
+                    .db
+                    .item_checks(item.id, 1)
+                    .await?
+                    .first()
+                    .is_none_or(|last| {
+                        last.result != HealthResult::Inconclusive
+                            || last.message.as_deref() != Some(message)
+                    })
+                {
+                    self.record(item, HealthResult::Inconclusive, Repair::None, message)
+                        .await?;
+                }
                 self.db.set_health(item.id, &next, status.recheck).await?;
                 Ok(())
             }

@@ -2548,7 +2548,7 @@ impl Db {
                 OR (COALESCE(next_health_check, 0) <= $2 \
                     AND (health_state IN (4, 5) OR (($3 OR EXISTS (SELECT 1 FROM urgent_health u WHERE u.item_id=items.id)) AND health_state <> 7)))) \
              ORDER BY CASE WHEN recheck_requested = 2 OR EXISTS (SELECT 1 FROM urgent_health u WHERE u.item_id=items.id) THEN 0 WHEN recheck_requested = 1 THEN 1 \
-                WHEN health_state IN (4, 5) THEN 2 WHEN health_state = 0 THEN 3 ELSE 4 END, \
+                WHEN health_state IN (4, 5) THEN 2 WHEN health_state = 3 THEN 3 WHEN health_state = 0 THEN 4 ELSE 5 END, \
                 COALESCE(health_requested_at, next_health_check, 0), COALESCE(release_date, created_at) DESC, id \
              LIMIT $4"
         );

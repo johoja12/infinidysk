@@ -421,8 +421,7 @@ impl Health {
         job_name: &str,
         existing: Option<RegrabIntent>,
     ) -> Result<Result<(), arr::Error>, Error> {
-        self.tracked_regrab_with_retry(item, arr, owner, job_name, existing, false)
-            .await
+        Box::pin(self.tracked_regrab_with_retry(item, arr, owner, job_name, existing, false)).await
     }
     pub(super) async fn tracked_search_again(
         &self,
@@ -432,7 +431,7 @@ impl Health {
         job_name: &str,
         existing: RegrabIntent,
     ) -> Result<Result<(), arr::Error>, Error> {
-        self.tracked_regrab_with_retry(item, arr, owner, job_name, Some(existing), true)
+        Box::pin(self.tracked_regrab_with_retry(item, arr, owner, job_name, Some(existing), true))
             .await
     }
     async fn tracked_regrab_with_retry(
@@ -558,6 +557,11 @@ impl Health {
                     != scope
                 {
                     return Err(arr::Error::Checkpoint);
+                }
+                if progress.requires_release_rejection() {
+                    self.reject(&current, &job_name)
+                        .await
+                        .map_err(|_| arr::Error::Checkpoint)?;
                 }
                 let terminal = progress.terminal();
                 let payload = serde_json::to_string(&Saved {

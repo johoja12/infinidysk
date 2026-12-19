@@ -162,6 +162,63 @@ async fn deletion_not_observed_is_never_blindly_replayed() {
     assert_eq!(f.state.search.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
+async fn unchanged_original_allows_one_delete_retry_after_observation() {
+    let f = Fixture::new().await;
+    let mut p = progress(&f).await;
+    let saved = recorder();
+    f.state.mode.store(2, Ordering::SeqCst);
+    assert!(run(&f, &mut p, &saved).await.is_err());
+    let mut journal = serde_json::to_value(&p).unwrap();
+    journal["delete_retry_after"] = json!(0);
+    let mut p = serde_json::from_value(journal).unwrap();
+    assert!(run(&f, &mut p, &saved).await.is_err());
+    let mut restored = serde_json::from_str(saved.lock().unwrap().as_ref().unwrap()).unwrap();
+    assert!(matches!(
+        run(&f, &mut restored, &saved).await,
+        Err(Error::Uncertain(_))
+    ));
+    assert_eq!(f.count("DELETE"), 2);
+    f.state.deleted.store(1, Ordering::SeqCst);
+    run(&f, &mut restored, &saved).await.unwrap();
+    assert_eq!(restored.stage, RegrabStage::Submitted);
+    assert_eq!(f.count("DELETE"), 2);
+}
+
+#[tokio::test]
+async fn expired_blocklist_wait_can_search_after_the_original_is_gone() {
+    let f = Fixture::new().await;
+    let http = reqwest::Client::new();
+    let mut journal = serde_json::to_value(progress(&f).await).unwrap();
+    journal["owner"]["download_id"] = json!("download-fixture");
+    journal["stage"] = json!("blocklist_pending");
+    journal["search_since"] = json!(0);
+    let mut p = serde_json::from_value(journal).unwrap();
+    assert!(matches!(
+        run(&f, &mut p, &recorder()).await,
+        Err(Error::Uncertain(_))
+    ));
+    f.state.deleted.store(1, Ordering::SeqCst);
+    let guard = AtomicUsize::new(0);
+    replace_tracked(&http, &f.arr, &mut p, Duration::ZERO, |next| {
+        let guard = &guard;
+        async move {
+            if next.requires_release_rejection() {
+                guard.fetch_add(1, Ordering::SeqCst);
+            }
+            if next.stage == RegrabStage::SearchPending {
+                assert_eq!(guard.load(Ordering::SeqCst), 1);
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(p.stage, RegrabStage::Submitted);
+    assert_eq!(f.count("POST /api/v3/history/failed"), 0);
+    assert_eq!(f.count("DELETE"), 0);
+}
+
+#[tokio::test]
 async fn accepted_search_with_failed_response_is_reconciled_without_reposting() {
     let f = Fixture::new().await;
     let mut p = progress(&f).await;
