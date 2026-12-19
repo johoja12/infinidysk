@@ -2522,9 +2522,28 @@ impl Db {
         routine: bool,
         limit: i64,
     ) -> Result<Vec<(Item, HealthStatus)>, Error> {
+        self.select_due_health_work(now, routine, limit, true).await
+    }
+
+    /// Health checks for the worker that leaves replacement and reconciliation to a separate task.
+    pub async fn due_health_checks(
+        &self,
+        now: i64,
+        routine: bool,
+    ) -> Result<Vec<(Item, HealthStatus)>, Error> {
+        self.select_due_health_work(now, routine, 1, false).await
+    }
+
+    async fn select_due_health_work(
+        &self,
+        now: i64,
+        routine: bool,
+        limit: i64,
+        replacements: bool,
+    ) -> Result<Vec<(Item, HealthStatus)>, Error> {
         // 4 = repairing, 5 = hidden, 7 = ignored.
         let sql = select_health!(
-            "WHERE kind <> $1 AND meta_blob IS NOT NULL AND ( \
+            "WHERE kind <> $1 AND meta_blob IS NOT NULL AND ($5 OR health_state NOT IN (4,5)) AND ( \
                 (recheck_requested <> 0 AND health_state NOT IN (4, 5)) \
                 OR (COALESCE(next_health_check, 0) <= $2 \
                     AND (health_state IN (4, 5) OR (($3 OR EXISTS (SELECT 1 FROM urgent_health u WHERE u.item_id=items.id)) AND health_state <> 7)))) \
@@ -2538,6 +2557,7 @@ impl Db {
             .bind(now)
             .bind(routine)
             .bind(limit)
+            .bind(replacements)
             .fetch_all(pool)
             .await?);
         rows.into_iter().map(TryInto::try_into).collect()

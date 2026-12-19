@@ -494,13 +494,14 @@ async fn playback_misses_a_minute_apart_do_not_repair() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn overdue_replacement_gets_a_turn_during_playback_rechecks() {
+async fn overdue_replacement_does_not_wait_for_a_blocked_confirmation() {
     use infinidysk_core::{BlobId, ItemKind};
     use infinidysk_db::HealthStatus;
 
     let (articles, len) = mkv("replacement-turn");
-    let server = LoopbackServer::start(articles.clone()).await.unwrap();
-    let (db, playback, _) = import(&server, &articles, len).await;
+    let full = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, playback, _) = import(&full, &articles, len).await;
+    let (server, mut gate) = LoopbackServer::start_gated(articles).await.unwrap();
     let dir = db.item(playback.parent.unwrap()).await.unwrap().unwrap();
     let mut replacement = Item::child(&dir, "pending.mkv", ItemKind::NzbFile).unwrap();
     let blob = BlobId::new();
@@ -522,12 +523,21 @@ async fn overdue_replacement_gets_a_turn_during_playback_rechecks() {
     });
     let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
 
-    for _ in 0..5 {
-        db.request_recheck(playback.id, Recheck::Playback)
-            .await
-            .unwrap();
-        assert!(health.step().await.unwrap());
-    }
+    db.request_recheck(playback.id, Recheck::Playback)
+        .await
+        .unwrap();
+    let worker = tokio::spawn(async move { health.run().await });
+    tokio::time::timeout(Duration::from_secs(30), gate.blocked())
+        .await
+        .expect("check started")
+        .expect("BODY is blocked");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while db.health(replacement.id).await.unwrap().unwrap().1.state == HealthState::Repairing {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("replacement work advanced during the check");
     assert_eq!(
         db.health(replacement.id).await.unwrap().unwrap().1.state,
         HealthState::ActionNeeded
@@ -536,6 +546,8 @@ async fn overdue_replacement_gets_a_turn_during_playback_rechecks() {
         db.health(playback.id).await.unwrap().unwrap().1.recheck,
         Recheck::Playback
     );
+    gate.release();
+    worker.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

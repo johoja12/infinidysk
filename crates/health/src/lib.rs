@@ -381,22 +381,18 @@ impl Health {
 
     pub async fn run(&self) {
         tokio::time::sleep(STARTUP_DELAY).await;
+        tokio::join!(self.run_checks(), self.run_replacements());
+    }
+
+    async fn run_checks(&self) {
         // Checked every turn, so a steady stream of due work cannot hold it off.
         let mut reconcile_at = tokio::time::Instant::now();
         loop {
-            // Persisted holds also recover after a crash, when no handles survive.
-            if let Ok(held) = self.db.reader_held_repairs().await {
-                for item in held {
-                    if let Err(error) = self.readers_closed(item).await {
-                        tracing::warn!(reason=%error, "reader-held repair recovery deferred");
-                    }
-                }
-            }
             if tokio::time::Instant::now() >= reconcile_at {
                 self.forget_deleted().await;
                 reconcile_at = tokio::time::Instant::now() + IDLE_POLL;
             }
-            match self.step().await {
+            match self.step_with_replacements(false).await {
                 Ok(true) => {}
                 Ok(false) => {
                     self.housekeep().await;
@@ -409,6 +405,41 @@ impl Health {
                 }
             }
         }
+    }
+
+    async fn run_replacements(&self) {
+        let mut recover_at = tokio::time::Instant::now();
+        loop {
+            if tokio::time::Instant::now() >= recover_at {
+                // Recover persisted holds after a crash, when no reader handles survive.
+                if let Ok(held) = self.db.reader_held_repairs().await {
+                    for item in held {
+                        if let Err(error) = self.readers_closed(item).await {
+                            tracing::warn!(reason=%error, "reader-held repair recovery deferred");
+                        }
+                    }
+                }
+                recover_at = tokio::time::Instant::now() + IDLE_POLL;
+            }
+            match self.step_replacement().await {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => tracing::warn!(reason=%error, "replacement work deferred"),
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    async fn step_replacement(&self) -> Result<bool, Error> {
+        if (self.importing)() {
+            return Ok(false);
+        }
+        let writing = self.db.write_permit().await;
+        let Some((item, status)) = self.db.due_replacement_health(now_ms()).await? else {
+            return Ok(false);
+        };
+        let settings = *self.settings.borrow();
+        Box::pin(self.work_item(item, status, &settings, Some(writing))).await
     }
 
     /// Advance only a repair explicitly held for a reader. Re-check after notification
@@ -495,16 +526,25 @@ impl Health {
     /// Does the most urgent due piece of health work; `false` when none is due or an
     /// import is running, which gets the connections first.
     pub async fn step(&self) -> Result<bool, Error> {
+        self.step_with_replacements(true).await
+    }
+
+    async fn step_with_replacements(&self, replacements: bool) -> Result<bool, Error> {
         if (self.importing)() {
             return Ok(false);
         }
         let mut writing = Some(self.db.write_permit().await);
         let settings = *self.settings.borrow();
-        let primary = self
-            .db
-            .due_health_work(now_ms(), settings.enabled, 1)
-            .await?
-            .pop();
+        let primary = if replacements {
+            self.db
+                .due_health_work(now_ms(), settings.enabled, 1)
+                .await?
+        } else {
+            self.db
+                .due_health_checks(now_ms(), settings.enabled)
+                .await?
+        }
+        .pop();
         let urgent = if let Some((item, status)) = &primary {
             status.recheck != Recheck::None
                 || matches!(status.state, HealthState::Repairing | HealthState::Hidden)
@@ -520,12 +560,13 @@ impl Health {
             let turn = self.maintenance_turn.fetch_add(1, Ordering::Relaxed) % 4;
             for offset in 0..4 {
                 match (turn + offset) % 4 {
-                    0 => {
+                    0 if replacements => {
                         chosen = self.db.due_replacement_health(now_ms()).await?;
                         if chosen.is_some() {
                             break;
                         }
                     }
+                    0 => {}
                     1 => match self.released(&mut writing, self.sweep_step()).await {
                         Ok(true) => {
                             self.priority_streak.store(0, Ordering::Relaxed);
@@ -566,10 +607,20 @@ impl Health {
         if urgent && !maintenance {
             self.priority_streak.fetch_add(1, Ordering::Relaxed);
         }
+        Box::pin(self.work_item(item, status, &settings, writing)).await
+    }
+
+    async fn work_item(
+        &self,
+        item: Item,
+        status: HealthStatus,
+        settings: &Settings,
+        mut writing: Writing,
+    ) -> Result<bool, Error> {
         let work = async {
             match status.state {
-                HealthState::Repairing => self.repair(&item, status, &settings, &mut writing).await,
-                HealthState::Hidden => self.reconcile(&item, status, &settings, &mut writing).await,
+                HealthState::Repairing => self.repair(&item, status, settings, &mut writing).await,
+                HealthState::Hidden => self.reconcile(&item, status, settings, &mut writing).await,
                 _ if !media::is_checkable(&item.name) => {
                     let ignored = HealthStatus {
                         state: HealthState::Ignored,
@@ -581,7 +632,7 @@ impl Health {
                         .set_health(item.id, &ignored, status.recheck)
                         .await?)
                 }
-                _ => self.check(&item, status, &settings, &mut writing).await,
+                _ => self.check(&item, status, settings, &mut writing).await,
             }
         };
         // One file's failure must not keep it first in line and starve the rest.
@@ -658,6 +709,7 @@ impl Health {
     /// Starts a repair of `id` now, whatever its checks found; the repair budget still
     /// applies. `false` if there is no such file.
     pub async fn request_repair(&self, id: ItemId) -> Result<bool, Error> {
+        let _publication = self.publication_gate.lock().await;
         let Some((_, mut status)) = self.db.health(id).await? else {
             return Ok(false);
         };
@@ -828,12 +880,9 @@ impl Health {
         // verdict/receipt writes. A comparison alone leaves a publication race.
         let _source_publication = Arc::clone(&self.mutation_gate).read_owned().await;
         let _publication = self.publication_gate.lock().await;
-        if self
-            .db
-            .health(item.id)
-            .await?
-            .is_none_or(|(_, current)| current.recheck_generation != status.recheck_generation)
-        {
+        if self.db.health(item.id).await?.is_none_or(|(_, current)| {
+            current.recheck_generation != status.recheck_generation || current.state != status.state
+        }) {
             return Ok(());
         }
         if self.client.repair_generation() != repair_generation {
