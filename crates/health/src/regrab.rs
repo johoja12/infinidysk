@@ -123,7 +123,8 @@ impl Health {
             }
         }
     }
-    /// Observation is independent of source lifetime and performs no external writes.
+    /// Observe pending regrabs and resume a confirmed deletion whose source is gone.
+    /// Uncertain mutations remain observation-only until their outcome is verified.
     pub async fn observe_regrabs(&self, before: i64, limit: u32) -> Result<u32, Error> {
         let rows = self.db.regrab_intents(before, false, limit).await?;
         let mut observed = 0;
@@ -139,6 +140,16 @@ impl Health {
                 self.db
                     .checkpoint_regrab(id, &row.scope, row.revision, &row.payload, row.terminal)
                     .await?;
+                continue;
+            }
+            let auto_repair = self.settings.borrow().auto_repair;
+            if matches!(
+                saved.progress.stage,
+                RegrabStage::Deleted | RegrabStage::Blocklisted
+            ) && auto_repair
+                && self.db.item(id).await?.is_none()
+            {
+                observed += u32::from(self.resume_detached(id, &row, saved).await?);
                 continue;
             }
             let result = self.observe_saved(id, &row, &mut saved).await;
@@ -168,6 +179,131 @@ impl Health {
         }
         Ok(observed)
     }
+    async fn resume_detached(
+        &self,
+        id: infinidysk_core::ItemId,
+        row: &RegrabIntent,
+        mut saved: Saved,
+    ) -> Result<bool, Error> {
+        let _source_mutation = self.mutation_gate.read().await;
+        let configuration = self.arr.clone();
+        let arr = configuration
+            .borrow()
+            .iter()
+            .find(|arr| arr.id.to_string() == saved.arr_id)
+            .cloned();
+        let version = AtomicI64::new(row.revision);
+        let outcome = if let Some(arr) = arr
+            && saved.arr_scope.as_deref() == Some(arr_scope(&arr).as_str())
+        {
+            let expected = arr_scope(&arr);
+            let arr_id = arr.id;
+            let version = &version;
+            let checkpoint = |progress: Regrab| {
+                let expected = &expected;
+                let configuration = &configuration;
+                let payload = Saved {
+                    arr_id: saved.arr_id.clone(),
+                    job_name: saved.job_name.clone(),
+                    arr_scope: Some(expected.clone()),
+                    abandoned: false,
+                    reviewed_at: saved.reviewed_at,
+                    observed_at: None,
+                    observation: None,
+                    progress,
+                };
+                async move {
+                    // Detached recovery may checkpoint a search or blocklist, never a delete.
+                    if matches!(
+                        payload.progress.stage,
+                        RegrabStage::Prepared | RegrabStage::DeletePending
+                    ) {
+                        return Err(arr::Error::Checkpoint);
+                    }
+                    let auto_repair = self.settings.borrow().auto_repair;
+                    if matches!(
+                        payload.progress.stage,
+                        RegrabStage::BlocklistPending | RegrabStage::SearchPending
+                    ) && (!auto_repair
+                        || (self.in_use)(id)
+                        || !self
+                            .repair_allowed(id, Some(payload.progress.owner.file_path().to_owned()))
+                            .await
+                            .map_err(|_| arr::Error::Checkpoint)?)
+                    {
+                        return Err(arr::Error::Checkpoint);
+                    }
+                    let _writing = self.db.write_permit().await;
+                    if !configuration
+                        .borrow()
+                        .iter()
+                        .any(|arr| arr.id == arr_id && arr_scope(arr) == *expected)
+                        || self
+                            .db
+                            .item(id)
+                            .await
+                            .map_err(|_| arr::Error::Checkpoint)?
+                            .is_some()
+                        || self
+                            .db
+                            .legacy_repair_held(id)
+                            .await
+                            .map_err(|_| arr::Error::Checkpoint)?
+                    {
+                        return Err(arr::Error::Checkpoint);
+                    }
+                    let terminal = payload.progress.terminal();
+                    let payload =
+                        serde_json::to_string(&payload).map_err(|_| arr::Error::Checkpoint)?;
+                    let revision = version.load(Ordering::Acquire);
+                    if !self
+                        .db
+                        .checkpoint_regrab(id, &row.scope, revision, &payload, terminal)
+                        .await
+                        .map_err(|_| arr::Error::Checkpoint)?
+                    {
+                        return Err(arr::Error::Checkpoint);
+                    }
+                    version.store(revision + 1, Ordering::Release);
+                    Ok(())
+                }
+            };
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(25),
+                arr::resume_detached_regrab(
+                    &self.http,
+                    &arr,
+                    &mut saved.progress,
+                    self.arr_wait,
+                    checkpoint,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(())) if saved.progress.terminal() => "replacement observed",
+                Ok(Ok(())) => "replacement search submitted",
+                Ok(Err(_)) | Err(_) => {
+                    "detached replacement recovery could not advance; will retry"
+                }
+            }
+        } else {
+            "removed source lacks current Arr configuration provenance"
+        };
+        saved.observed_at = Some(infinidysk_db::now_ms());
+        saved.observation = Some(outcome.into());
+        let revision = version.load(Ordering::Acquire);
+        Ok(self
+            .db
+            .checkpoint_regrab(
+                id,
+                &row.scope,
+                revision,
+                &serde_json::to_string(&saved)?,
+                saved.progress.terminal(),
+            )
+            .await?)
+    }
+
     async fn observe_saved(
         &self,
         id: infinidysk_core::ItemId,
@@ -542,6 +678,8 @@ mod tests {
         deletes: AtomicUsize,
         searches: AtomicUsize,
         replaced: AtomicUsize,
+        original_blocklisted: AtomicUsize,
+        blocklists: AtomicUsize,
     }
     async fn handle(State(s): State<Arc<Remote>>, req: Request) -> Response {
         let path = req.uri().path();
@@ -549,6 +687,10 @@ mod tests {
         if method == "DELETE" {
             s.deletes.fetch_add(1, Ordering::SeqCst);
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        if path.starts_with("/api/v3/history/failed/") && method == "POST" {
+            s.blocklists.fetch_add(1, Ordering::SeqCst);
+            return StatusCode::OK.into_response();
         }
         if path.ends_with("/command") && method == "POST" {
             s.searches.fetch_add(1, Ordering::SeqCst);
@@ -561,6 +703,7 @@ mod tests {
             "/api/v3/rootfolder"=>serde_json::json!([{ "path":"/fixture" }]),
             "/api/v3/moviefile/7"=>serde_json::json!({"id":7,"movieId":3,"path":"/fixture/file.mkv"}),
             "/api/v3/movie/3"=>serde_json::json!({"movieFile":if s.replaced.load(Ordering::SeqCst)>0 {serde_json::json!({"id":8,"path":"/fixture/replacement.mkv"})}else if s.deletes.load(Ordering::SeqCst)>0 {serde_json::Value::Null}else{serde_json::json!({"id":7,"path":"/fixture/file.mkv"})}}),
+            "/api/v3/history" if s.original_blocklisted.load(Ordering::SeqCst)>0 && req.uri().query().is_some_and(|query| query.contains("eventType=4"))=>serde_json::json!({"records":[{"id":5,"downloadId":"fixture-job","eventType":"downloadFailed","data":{}}],"totalRecords":1}),
             "/api/v3/history"=>serde_json::json!({"records":[],"totalRecords":0}),
             "/api/v3/queue/details"=>serde_json::json!([]),
             "/api/v3/command"=>if s.searches.load(Ordering::SeqCst)>0 {serde_json::json!([{"id":11,"body":{"name":"MoviesSearch","movieIds":[3]}}])}else{serde_json::json!([])},
@@ -1048,5 +1191,135 @@ mod tests {
         drop(health);
         db.close().await;
         let _ = std::fs::remove_file(path);
+    }
+    #[tokio::test]
+    async fn detached_deleted_checkpoint_submits_once_and_observes_a_lost_response() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let root = db
+            .item(infinidysk_core::ItemId::CONTENT)
+            .await
+            .unwrap()
+            .unwrap();
+        let item = Item::child(&root, "fixture.mkv", ItemKind::NzbFile).unwrap();
+        db.insert(std::slice::from_ref(&item), &[]).await.unwrap();
+        let remote = Arc::new(Remote::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let arr = Arr {
+            id: uuid::Uuid::new_v4(),
+            name: "fixture".into(),
+            profile: arr::Profile::Radarr,
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            api_key: "fixture-secret".into(),
+        };
+        let router = Router::new()
+            .fallback(handle)
+            .with_state(Arc::clone(&remote));
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let owner = serde_json::from_value(serde_json::json!({
+            "media": {"Movie":3}, "imported_path":"/fixture/file.mkv", "recorded_file":7,
+            "current":{"id":7,"path":"/fixture/file.mkv"}, "download_id":"fixture-job"
+        }))
+        .unwrap();
+        let mut saved = Saved {
+            arr_id: arr.id.to_string(),
+            job_name: "fixture".into(),
+            arr_scope: None,
+            progress: Regrab::new(&owner),
+            abandoned: false,
+            reviewed_at: 0,
+            observed_at: None,
+            observation: None,
+        };
+        saved.progress.stage = RegrabStage::Deleted;
+        db.prepare_regrab(
+            item.id,
+            "fixture-scope",
+            &serde_json::to_string(&saved).unwrap(),
+        )
+        .await
+        .unwrap();
+        db.delete_item(item.id).await.unwrap();
+        let expected = arr_scope(&arr);
+        let (_arr, arrs) = watch::channel(vec![arr]);
+        let (_tx, settings) = watch::channel(super::super::Settings {
+            auto_repair: true,
+            ..Default::default()
+        });
+        let client = Arc::new(infinidysk_nntp::Client::new(
+            Vec::<infinidysk_nntp::Provider>::new(),
+        ));
+        let authority = Arc::new(AtomicUsize::new(0));
+        let checks = Arc::clone(&authority);
+        let health = Health::new(db.clone(), client, arrs, settings)
+            .unwrap()
+            .with_repair_authority(Arc::new(move |_, _| {
+                let allowed = checks.load(Ordering::SeqCst) == 1;
+                Box::pin(async move { Ok(allowed) })
+            }));
+        health.observe_regrabs(i64::MAX, 10).await.unwrap();
+        assert_eq!(
+            remote.searches.load(Ordering::SeqCst),
+            0,
+            "missing Arr provenance cannot authorize a search"
+        );
+        let row = db.regrab_intent(item.id).await.unwrap().unwrap();
+        saved.arr_scope = Some(expected);
+        assert!(
+            db.checkpoint_regrab(
+                item.id,
+                &row.scope,
+                row.revision,
+                &serde_json::to_string(&saved).unwrap(),
+                false
+            )
+            .await
+            .unwrap()
+        );
+
+        health.observe_regrabs(i64::MAX, 10).await.unwrap();
+        assert_eq!(
+            remote.deletes.load(Ordering::SeqCst),
+            0,
+            "detached repair cannot delete the original again"
+        );
+        assert_eq!(
+            remote.searches.load(Ordering::SeqCst),
+            0,
+            "Arr must report the original is gone"
+        );
+        // Simulate the old deletion becoming visible on the Arr after the source disappeared.
+        remote.deletes.store(1, Ordering::SeqCst);
+        remote.original_blocklisted.store(1, Ordering::SeqCst);
+        health.observe_regrabs(i64::MAX, 10).await.unwrap();
+        assert_eq!(
+            remote.searches.load(Ordering::SeqCst),
+            0,
+            "a read-only library path denies the write"
+        );
+        authority.store(1, Ordering::SeqCst);
+        health.observe_regrabs(i64::MAX, 10).await.unwrap();
+        let row = db.regrab_intent(item.id).await.unwrap().unwrap();
+        assert_eq!(
+            serde_json::from_str::<Saved>(&row.payload)
+                .unwrap()
+                .progress
+                .stage,
+            RegrabStage::SearchPending
+        );
+        assert_eq!(remote.searches.load(Ordering::SeqCst), 1);
+
+        health.observe_regrabs(i64::MAX, 10).await.unwrap();
+        let row = db.regrab_intent(item.id).await.unwrap().unwrap();
+        let recovered: Saved = serde_json::from_str(&row.payload).unwrap();
+        assert_eq!(recovered.progress.stage, RegrabStage::Submitted);
+        assert_eq!(recovered.progress.command, Some(11));
+        remote.replaced.store(1, Ordering::SeqCst);
+        health.observe_regrabs(i64::MAX, 10).await.unwrap();
+        assert!(db.regrab_intent(item.id).await.unwrap().unwrap().terminal);
+        assert_eq!(remote.deletes.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.searches.load(Ordering::SeqCst), 1);
+        assert_eq!(remote.blocklists.load(Ordering::SeqCst), 0);
+        assert!(db.item(item.id).await.unwrap().is_none());
+        task.abort();
     }
 }

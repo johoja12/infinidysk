@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 pub use repair::tracked::{
     Regrab, RegrabStage, legacy_replacement_observed, observe_tracked, regrab_replaced,
-    replace_tracked, search_again_tracked,
+    replace_tracked, resume_detached_regrab, search_again_tracked,
 };
 pub use repair::{
     Import, Owner, all_imports, imports, owner, owner_of_file, replace, replacement_failed,

@@ -220,6 +220,20 @@ fn search(owner: &Owner) -> Value {
         Media::Book { id, .. } => json!({"name":"BookSearch","bookIds":[id]}),
     }
 }
+async fn blocklist_observed(s: &Session<'_>, job: &str) -> Result<bool, Error> {
+    let failed: Page = fetch(s.call(Method::GET, "history").query(&[
+        ("downloadId", job),
+        ("eventType", "4"),
+        ("pageSize", "1"),
+    ]))
+    .await?;
+    Ok(failed.records.iter().any(|r| {
+        r.download_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(job))
+    }))
+}
+
 async fn commands(s: &Session<'_>) -> Result<Vec<Value>, Error> {
     let rows: Vec<Value> = fetch(s.call(Method::GET, "command")).await?;
     let mut ids = std::collections::HashSet::new();
@@ -284,13 +298,59 @@ where
     F: Fn(Regrab) -> Fut,
     Fut: Future<Output = Result<(), Error>>,
 {
+    replace_tracked_inner(http, arr, progress, wait, checkpoint, false).await
+}
+
+/// Continue a verified journal after infinidysk's source disappeared. The Arr must
+/// confirm the old file is gone before any further blocklist or search operation.
+pub async fn resume_detached_regrab<F, Fut>(
+    http: &reqwest::Client,
+    arr: &Arr,
+    progress: &mut Regrab,
+    wait: Duration,
+    checkpoint: F,
+) -> Result<(), Error>
+where
+    F: Fn(Regrab) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
+    if !matches!(
+        progress.stage,
+        RegrabStage::Deleted | RegrabStage::Blocklisted
+    ) || progress
+        .owner
+        .current
+        .as_ref()
+        .map(|file| file.id)
+        .or(progress.owner.recorded_file)
+        .is_none_or(|id| id <= 0)
+    {
+        return Err(Error::Unexpected(
+            "detached regrab lacks a confirmed original file checkpoint",
+        ));
+    }
+    replace_tracked_inner(http, arr, progress, wait, checkpoint, true).await
+}
+
+async fn replace_tracked_inner<F, Fut>(
+    http: &reqwest::Client,
+    arr: &Arr,
+    progress: &mut Regrab,
+    wait: Duration,
+    checkpoint: F,
+    detached: bool,
+) -> Result<(), Error>
+where
+    F: Fn(Regrab) -> Fut,
+    Fut: Future<Output = Result<(), Error>>,
+{
     if progress.version != 1 {
         return Err(Error::Unexpected("unsupported regrab journal version"));
     }
     if progress.stage == RegrabStage::Replaced {
         return Ok(());
     }
-    if progress.owner.replaced() {
+    if !detached && progress.owner.replaced() {
         let mut next = progress.clone();
         next.stage = RegrabStage::Replaced;
         save(progress, next, &checkpoint).await?;
@@ -307,7 +367,7 @@ where
     if progress.stage == RegrabStage::Submitted {
         return Ok(());
     }
-    if observed == Target::Same && matches!(progress.stage, RegrabStage::SearchPending) {
+    if observed == Target::Same && (detached || progress.stage == RegrabStage::SearchPending) {
         return Err(Error::Unexpected(
             "deleted target reappeared; review before further mutation",
         ));
@@ -379,6 +439,13 @@ where
                 }
                 if progress.search_since.is_none() {
                     if let Some(job) = progress.owner.download_id() {
+                        // Old Deleted journals can predate the stored blocklist baseline.
+                        if detached && blocklist_observed(&s, job).await? {
+                            let mut next = progress.clone();
+                            next.stage = RegrabStage::Blocklisted;
+                            save(progress, next, &checkpoint).await?;
+                            continue;
+                        }
                         let grabbed: Page = fetch(s.call(Method::GET, "history").query(&[
                             ("downloadId", job),
                             ("eventType", GRABBED),
@@ -442,17 +509,7 @@ where
                 let Some(job) = progress.owner.download_id() else {
                     return Err(Error::Unexpected("blocklist journal lacks provenance"));
                 };
-                let failed: Page = fetch(s.call(Method::GET, "history").query(&[
-                    ("downloadId", job),
-                    ("eventType", "4"),
-                    ("pageSize", "1"),
-                ]))
-                .await?;
-                if !failed.records.iter().any(|r| {
-                    r.download_id
-                        .as_deref()
-                        .is_some_and(|d| d.eq_ignore_ascii_case(job))
-                }) {
+                if !blocklist_observed(&s, job).await? {
                     return Err(Error::Uncertain(
                         "blocklist outcome is unknown; awaiting observation",
                     ));
@@ -468,6 +525,11 @@ where
                         next.stage = RegrabStage::Replaced;
                         save(progress, next, &checkpoint).await?;
                         return Ok(());
+                    }
+                    Target::Same if detached => {
+                        return Err(Error::Unexpected(
+                            "detached regrab original file is still visible",
+                        ));
                     }
                     Target::Same => {
                         // Older journals could reach this stage before deleting. Keep
@@ -510,11 +572,17 @@ where
                     save(progress, next, &checkpoint).await?;
                     return Ok(());
                 }
-                if target(&s, &progress.owner).await? == Target::Replaced {
-                    let mut next = progress.clone();
-                    next.stage = RegrabStage::Replaced;
-                    save(progress, next, &checkpoint).await?;
-                    return Ok(());
+                match target(&s, &progress.owner).await? {
+                    Target::Replaced => {
+                        let mut next = progress.clone();
+                        next.stage = RegrabStage::Replaced;
+                        save(progress, next, &checkpoint).await?;
+                        return Ok(());
+                    }
+                    Target::Same => {
+                        return Err(Error::Unexpected("deleted target reappeared; search held"));
+                    }
+                    Target::Gone => {}
                 }
                 let expected = search(&progress.owner);
                 let before = commands(&s)
@@ -667,20 +735,10 @@ pub async fn observe_tracked(
             }
         }
         RegrabStage::BlocklistPending => {
-            if let Some(job) = progress.owner.download_id() {
-                let failed: Page = fetch(s.call(Method::GET, "history").query(&[
-                    ("downloadId", job),
-                    ("eventType", "4"),
-                    ("pageSize", "1"),
-                ]))
-                .await?;
-                if failed.records.iter().any(|r| {
-                    r.download_id
-                        .as_deref()
-                        .is_some_and(|id| id.eq_ignore_ascii_case(job))
-                }) {
-                    progress.stage = RegrabStage::Blocklisted;
-                }
+            if let Some(job) = progress.owner.download_id()
+                && blocklist_observed(&s, job).await?
+            {
+                progress.stage = RegrabStage::Blocklisted;
             }
         }
         _ => {}
