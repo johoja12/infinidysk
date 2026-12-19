@@ -517,10 +517,16 @@ impl Health {
             primary.is_none() || !urgent || self.priority_streak.load(Ordering::Relaxed) >= 4;
         let mut chosen = None;
         if maintenance {
-            let turn = self.maintenance_turn.fetch_add(1, Ordering::Relaxed) % 3;
-            for offset in 0..3 {
-                match (turn + offset) % 3 {
-                    0 => match self.released(&mut writing, self.sweep_step()).await {
+            let turn = self.maintenance_turn.fetch_add(1, Ordering::Relaxed) % 4;
+            for offset in 0..4 {
+                match (turn + offset) % 4 {
+                    0 => {
+                        chosen = self.db.due_replacement_health(now_ms()).await?;
+                        if chosen.is_some() {
+                            break;
+                        }
+                    }
+                    1 => match self.released(&mut writing, self.sweep_step()).await {
                         Ok(true) => {
                             self.priority_streak.store(0, Ordering::Relaxed);
                             return Ok(true);
@@ -530,7 +536,7 @@ impl Health {
                             tracing::warn!(reason=%error,"content sweep could not advance; other health work continues");
                         }
                     },
-                    1 => {
+                    2 => {
                         if !(self.streaming)()
                             && let Some(analyzer) = &self.analyzer
                             && let Some((item, requested)) = self.db.next_media_probe().await?
@@ -739,9 +745,9 @@ impl Health {
         let Some((item, mut status)) = self.db.health(id).await? else {
             return Ok(false);
         };
-        if !self.mark_current(&item, identity, missing, corrupt).await? {
+        let Some(new_damage) = self.mark_current(&item, identity, missing, corrupt).await? else {
             return Ok(false);
-        }
+        };
         if matches!(
             status.state,
             HealthState::Unchecked | HealthState::Healthy | HealthState::Degraded
@@ -753,6 +759,10 @@ impl Health {
         if status.state == HealthState::Suspect {
             // A file suspect only for its container now has its first article miss.
             let probe = self.db.media_probe(id).await?;
+            if !new_damage && !probe.structural_hold && status.recheck == Recheck::Playback {
+                // Keep the pending confirmation valid when playback hits the same hole again.
+                return Ok(true);
+            }
             if probe.structural_hold {
                 self.db
                     .set_structural(id, probe.defect.as_ref(), false)
@@ -1816,26 +1826,26 @@ impl Health {
         identity: Option<&[u8]>,
         missing: &[usize],
         corrupt: &[usize],
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<bool>, Error> {
         for _ in 0..4 {
             let Some((id, raw, mut meta)) = self.meta_snapshot(item).await? else {
-                return Ok(false);
+                return Ok(None);
             };
             if let Some(identity) = identity
                 && meta.content_identity()? != identity
             {
-                return Ok(false);
+                return Ok(None);
             }
             if !check::mark(&mut meta, missing, corrupt) {
                 if self.db.metadata_is_current(item.id, id, &raw).await? {
-                    return Ok(true);
+                    return Ok(Some(false));
                 }
             } else if self
                 .db
                 .update_metadata_if_current(item.id, id, &raw, &blob::encode_meta(&meta)?)
                 .await?
             {
-                return Ok(true);
+                return Ok(Some(true));
             }
         }
         Err(Error::Regrab(

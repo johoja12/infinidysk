@@ -2543,6 +2543,20 @@ impl Db {
         rows.into_iter().map(TryInto::try_into).collect()
     }
 
+    /// Oldest due replacement or reconciliation step, even when rechecks keep arriving.
+    pub async fn due_replacement_health(
+        &self,
+        now: i64,
+    ) -> Result<Option<(Item, HealthStatus)>, Error> {
+        let sql = select_health!(
+            "WHERE kind<>1 AND meta_blob IS NOT NULL AND health_state IN (4,5) \
+             AND COALESCE(next_health_check,0)<=$1 ORDER BY COALESCE(next_health_check,0),id LIMIT 1"
+        );
+        let row: Option<HealthWorkRow> =
+            on!(self, pool => sqlx::query_as(sql).bind(now).fetch_optional(pool).await?);
+        row.map(TryInto::try_into).transpose()
+    }
+
     /// Maintenance gets a bounded slot even under a stream of explicit requests.
     pub async fn due_routine_health(
         &self,

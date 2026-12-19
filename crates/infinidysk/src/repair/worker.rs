@@ -253,8 +253,11 @@ impl Worker {
                 }
                 return Ok(true);
             }
+            // A delayed health turn must still reach Arr once PAR2 declined the same damage.
+            let replacement_due = scope.item.health_state == HealthState::Repairing
+                && matches!(row.state.as_str(), "unsupported" | "limit");
             if matches!(row.state.as_str(), "unsupported" | "limit" | "healthy")
-                && row.next_attempt > now
+                && (replacement_due || row.next_attempt > now)
                 && data.faults == scope.faults
                 && data.policy == settings
                 && data.reason.as_deref() != Some("source has no imported PAR2 proof")

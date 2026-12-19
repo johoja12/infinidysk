@@ -225,12 +225,7 @@ impl Health {
                     }
                     if let Ok(sample) = result {
                         sample_count = sample.sampled;
-                        if !self
-                            .mark_current(&item, Some(&identity), &sample.missing, &sample.corrupt)
-                            .await?
-                        {
-                            outcome = "skipped";
-                        } else if !sample.missing.is_empty() || !sample.corrupt.is_empty() {
+                        if !sample.missing.is_empty() || !sample.corrupt.is_empty() {
                             outcome = "damaged";
                             // Use the ordinary confirmation/repair policy, including cached
                             // copies, reader holds, and the auto-repair setting.
@@ -245,6 +240,12 @@ impl Health {
                             {
                                 outcome = "skipped";
                             }
+                        } else if self
+                            .mark_current(&item, Some(&identity), &[], &[])
+                            .await?
+                            .is_none()
+                        {
+                            outcome = "skipped";
                         } else if sample.inconclusive == 0 && sample.sampled > 0 {
                             outcome = "healthy";
                         }

@@ -469,10 +469,73 @@ async fn playback_misses_a_minute_apart_do_not_repair() {
         .await
         .unwrap();
     health.report(item.id, &[1], &[]).await.unwrap();
+    let generation = db
+        .health(item.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .1
+        .recheck_generation;
+    assert_eq!(generation, status.recheck_generation);
+    health.report(item.id, &[], &[2]).await.unwrap();
+    assert_eq!(
+        db.health(item.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .1
+            .recheck_generation,
+        generation + 1
+    );
     assert!(health.step().await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
     assert_eq!(status.state, HealthState::Suspect);
     assert_eq!(status.next_check, Some(first + 15 * 60_000));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn overdue_replacement_gets_a_turn_during_playback_rechecks() {
+    use infinidysk_core::{BlobId, ItemKind};
+    use infinidysk_db::HealthStatus;
+
+    let (articles, len) = mkv("replacement-turn");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, playback, _) = import(&server, &articles, len).await;
+    let dir = db.item(playback.parent.unwrap()).await.unwrap().unwrap();
+    let mut replacement = Item::child(&dir, "pending.mkv", ItemKind::NzbFile).unwrap();
+    let blob = BlobId::new();
+    replacement.meta_blob = Some(blob);
+    let data = db.blob(playback.meta_blob.unwrap()).await.unwrap().unwrap();
+    let status = HealthStatus {
+        state: HealthState::Repairing,
+        next_check: Some(0),
+        ..HealthStatus::default()
+    };
+    db.import_items_with_sources(&[(replacement.clone(), status)], &[(blob, &data)], &[])
+        .await
+        .unwrap();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings {
+        auto_repair: false,
+        enabled: false,
+        ..Settings::default()
+    });
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+
+    for _ in 0..5 {
+        db.request_recheck(playback.id, Recheck::Playback)
+            .await
+            .unwrap();
+        assert!(health.step().await.unwrap());
+    }
+    assert_eq!(
+        db.health(replacement.id).await.unwrap().unwrap().1.state,
+        HealthState::ActionNeeded
+    );
+    assert_eq!(
+        db.health(playback.id).await.unwrap().unwrap().1.recheck,
+        Recheck::Playback
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

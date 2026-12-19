@@ -791,6 +791,45 @@ async fn reconstruction_limit_is_terminal_for_the_same_damage_and_policy_without
             .await
             .expect("cooldown permits normal confirmed-damage policy")
     );
+    let row = fixture
+        .db
+        .repair_attempts(1)
+        .await
+        .expect("attempt")
+        .remove(0);
+    assert!(
+        fixture
+            .db
+            .update_repair_attempt(
+                &row,
+                "limit",
+                row.priority,
+                0,
+                infinidysk_db::now_ms(),
+                &row.payload,
+            )
+            .await
+            .expect("expire the local cooldown")
+    );
+    let (_, mut health) = fixture
+        .db
+        .health(fixture.item.id)
+        .await
+        .expect("health")
+        .expect("source");
+    health.state = HealthState::Repairing;
+    fixture
+        .db
+        .set_health(fixture.item.id, &health, health.recheck)
+        .await
+        .expect("confirm damage");
+    assert!(
+        !fixture
+            .worker
+            .offer(fixture.item.id, fixture.settings)
+            .await
+            .expect("expired cooldown still permits Arr replacement for confirmed damage")
+    );
     assert!(
         !fixture
             .worker
