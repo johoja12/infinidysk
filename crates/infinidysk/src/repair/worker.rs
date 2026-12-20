@@ -10,7 +10,7 @@ use infinidysk_db::{
 };
 use infinidysk_health::{
     Health,
-    par2::{self, ArticleOutcome, Budget, DiscoveryBudget},
+    par2::{self, ArticleOutcome, Budget, DiscoveryBudget, Pause},
 };
 use infinidysk_native_cache::repair::{
     Error as StoreError, Geometry, Patch, Proof, Revision, Store,
@@ -548,13 +548,14 @@ impl Worker {
         }
         let child = cancel.child_token();
         let _stop = child.clone().drop_guard();
+        let pause = Pause::default();
         let run = async {
             let store = Arc::clone(&self.store);
             let (scratch, available) = tokio::task::spawn_blocking(move || store.attempt_file())
                 .await
                 .map_err(|_| par2::Error::Worker)?
                 .map_err(|error| par2::Error::Scratch(std::io::Error::other(error)))?;
-            let plan = par2::discover_buffered(
+            let plan = par2::discover_buffered_with_pause(
                 self.client.clone(),
                 par2::DiscoveryInput {
                     posts: input.posts,
@@ -566,16 +567,37 @@ impl Worker {
                 child.clone(),
                 scratch,
                 available,
+                pause.clone(),
             )
             .await?;
             plan.execute_articles(self.client.clone(), child.clone())
                 .await
         };
-        let result = tokio::select! {
-            ()=cancel.cancelled()=>return Ok(false),
-            ()=async {loop {tokio::time::sleep(Duration::from_millis(100)).await;if self.busy(){break;}}}=>{child.cancel();Err(par2::Error::Cancelled)},
-            result=tokio::time::timeout(Duration::from_mins(30),run)=>result.unwrap_or(Err(par2::Error::AttemptTimeout)),
+        let mut run = Box::pin(pause.timeout(Duration::from_mins(30), run));
+        let mut foreground = tokio::time::interval(Duration::from_millis(100));
+        foreground.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut reported_resume = false;
+        let mut report_resume = || {
+            if !reported_resume && pause.has_resumed() {
+                tracing::info!(
+                    item = %item, attempt = %row.id, run = %data.run, attempt_number = data.attempts,
+                    "PAR2 attempt resumed after foreground work"
+                );
+                reported_resume = true;
+            }
         };
+        let result = loop {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Ok(false),
+                _ = foreground.tick() => {
+                    report_resume();
+                    pause.set_paused(self.busy());
+                }
+                result = &mut run => break result.unwrap_or(Err(par2::Error::AttemptTimeout)),
+            }
+        };
+        report_resume();
         match result {
             Ok(ArticleOutcome::Healthy) => {
                 data.phase = "healthy".into();
@@ -714,15 +736,7 @@ impl Worker {
                 )
                 .await
             }
-            Err(par2::Error::Cancelled) => {
-                self.disposition(
-                    &row,
-                    "deferred",
-                    "repair yielded to foreground work",
-                    now_ms() + 5 * SECOND,
-                )
-                .await
-            }
+            Err(par2::Error::Cancelled) => Ok(false),
             Err(error) => {
                 let timeout = matches!(
                     &error,
@@ -922,6 +936,28 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::timeouts_exhausted;
+    #[tokio::test(start_paused = true)]
+    async fn foreground_pauses_preserve_the_active_time_budget() {
+        use super::Pause;
+        use futures_util::poll;
+        use std::{future::pending, task::Poll, time::Duration};
+
+        let pause = Pause::default();
+        let timed = pause.timeout(Duration::from_secs(2), pending::<()>());
+        tokio::pin!(timed);
+        assert_eq!(poll!(&mut timed), Poll::Pending);
+        tokio::time::advance(Duration::from_secs(1)).await;
+
+        pause.set_paused(true);
+        tokio::time::advance(Duration::from_mins(1)).await;
+        assert_eq!(poll!(&mut timed), Poll::Pending);
+        pause.set_paused(false);
+        assert_eq!(poll!(&mut timed), Poll::Pending);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert_eq!(timed.await, None);
+    }
+
     #[test]
     fn repeated_par2_timeouts_are_bounded() {
         assert!(!timeouts_exhausted(0));
