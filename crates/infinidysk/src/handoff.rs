@@ -5,23 +5,25 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use infinidysk_core::{FileMeta, ItemId, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, media};
 use infinidysk_db::{Db, Handoff};
 use infinidysk_queue::{HandoffJob, HandoffWriter, Written};
 use infinidysk_vfs::Vfs;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::config::{ImportStrategy, Settings};
-use crate::confined::{Entry, Root};
+use crate::confined::{self, Entry, Root};
 
 /// Release subtitles written beside the STRMs; Arrs import them with the video.
 const SUBTITLES: [&str; 7] = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
@@ -117,6 +119,15 @@ impl Writer {
         .await
     }
 
+    /// The public URL the settings hold now.
+    pub fn public_url(&self) -> String {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .public_url
+            .clone()
+    }
+
     fn config(&self) -> Config {
         self.config
             .read()
@@ -152,7 +163,7 @@ impl Writer {
                 let url = c.strm_url(file.item, ext);
                 (dir.join(strm), url.into_bytes(), None)
             } else if is_subtitle(name) {
-                match self.read(file.meta).await {
+                match self.read(file.meta, job.repair_source).await {
                     Ok(bytes) => {
                         let size = bytes.len() as u64;
                         (dir.join(name), bytes, Some(size))
@@ -216,12 +227,19 @@ impl Writer {
     }
 
     /// A subtitle's bytes, up to [`MAX_SUBTITLE_BYTES`].
-    async fn read(&self, meta: &FileMeta) -> Result<Vec<u8>, String> {
+    async fn read(
+        &self,
+        meta: &FileMeta,
+        source: Option<(BlobId, i64)>,
+    ) -> Result<Vec<u8>, String> {
         let size = meta.size();
         if size > MAX_SUBTITLE_BYTES {
             return Err(format!("larger than {MAX_SUBTITLE_BYTES} bytes"));
         }
-        let mut reader = self.vfs.open_meta(meta).map_err(|e| e.to_string())?;
+        let mut reader = self
+            .vfs
+            .open_meta_with_source(meta, source)
+            .map_err(|e| e.to_string())?;
         reader.set_end(size);
         let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
         reader
@@ -409,19 +427,20 @@ fn make_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         make_dir(parent, owner)?;
     }
-    match DirBuilder::new().mode(0o755).create(dir) {
+    match DirBuilder::new().mode(0o777).create(dir) {
         Ok(()) => own(dir, owner),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-/// Gives what root created to `PUID`/`PGID`; otherwise it is ours already.
-fn own(path: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.uid() == 0 && uid != 0 {
-        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
-    }
-    Ok(())
+/// Gives what root created to `PUID`/`PGID`; otherwise it is ours already. The folder is
+/// opened without following a symlink and owned through that descriptor, so swapping it
+/// for a symlink cannot redirect the change.
+fn own(path: &Path, owner: (u32, u32)) -> io::Result<()> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let dir = open(path, flags, Mode::empty())?;
+    confined::own(&dir, owner)
 }
 
 /// Removes a handoff file, then the folders this empties below its category folder.
@@ -503,8 +522,69 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn new_strm_files_and_folders_follow_the_umask() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::process::Command;
+
+        use nix::sys::stat::{Mode, umask};
+        use nix::unistd::{getegid, geteuid};
+
+        const CHILD: &str = "INFINIDYSK_TEST_1969_CHILD";
+        const TEST: &str = "handoff::tests::new_strm_files_and_folders_follow_the_umask";
+        // Only the child changes the umask, so tests running beside this one keep theirs.
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        umask(Mode::from_bits_truncate(0o002));
+        // A default ACL on the temp folder replaces the umask, so the modes below would not hold.
+        let probe = std::env::temp_dir().join(format!("infinidysk-umask-{}", ItemId::new()));
+        DirBuilder::new().mode(0o777).create(&probe).unwrap();
+        let probed = fs::metadata(&probe).unwrap().mode() & 0o777;
+        fs::remove_dir(&probe).unwrap();
+        if probed != 0o775 {
+            eprintln!("skipped: the temp folder does not apply the umask ({probed:o})");
+            return;
+        }
+        let owner = (geteuid().as_raw(), getegid().as_raw());
+        let root = std::env::temp_dir().join(format!("infinidysk-handoff-{}", ItemId::new()));
+        make_dir(&root, owner).unwrap();
+        let category = root.join("tv");
+        let job = category.join("job");
+        let file = job.join("a.strm");
+        Root::open(&root)
+            .unwrap()
+            .write(&file, b"pointer", owner)
+            .unwrap();
+
+        for folder in [&root, &category, &job] {
+            assert_eq!(
+                fs::metadata(folder).unwrap().mode() & 0o777,
+                0o775,
+                "{folder:?}"
+            );
+        }
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o664);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[tokio::test]
     async fn writes_strms_and_subtitles_then_removes_what_no_arr_took() {
+        use infinidysk_core::Par2Proof;
+        use infinidysk_nntp::{RepairKey, Workload};
+
         let subtitle = b"1\n00:00:01,000 --> 00:00:02,000\nhello\n".repeat(500);
         let articles = post("s", "a.en.srt", &subtitle, 4096);
         let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -538,7 +618,7 @@ mod tests {
         .unwrap();
         let vfs = Arc::new(Vfs::new(
             db.clone(),
-            client,
+            Arc::clone(&client),
             Budget::new(1 << 20),
             0,
             "/mnt",
@@ -575,6 +655,7 @@ mod tests {
         let ids = [ItemId::new(), ItemId::new(), ItemId::new()];
         let job = || HandoffJob {
             job: JobId::new(),
+            repair_source: None,
             category: "tv",
             folder: "job",
             kinds: &[media::Kind::Video],
@@ -604,6 +685,48 @@ mod tests {
         writer.discard(&written);
         assert!(!root.exists(), "the emptied job folder goes");
         assert!(dir.join("tv").is_dir(), "the category folder stays");
+
+        // A repaired first article has no ID. Only the queued NZB and its
+        // generation can supply it before the new item has been published.
+        let source = (BlobId::new(), 7);
+        let first = client
+            .body(&articles[0].message_id, Workload::Queue, None)
+            .await
+            .unwrap();
+        client.set_repairs(Box::new(move |key| {
+            let RepairKey::Omitted(k) = key else {
+                return None;
+            };
+            if (k.nzb, k.generation) != source || k.range.start != 0 {
+                return None;
+            }
+            let body = first.clone();
+            Some(Box::pin(async move { Ok(Some(body)) }))
+        }));
+        let mut repaired = sub_meta.clone();
+        let FileMeta::Nzb(file) = &mut repaired else {
+            unreachable!()
+        };
+        file.segments.items[0].id.clear();
+        file.segments.sizes_trusted = true;
+        file.proof = Some(Par2Proof {
+            set_id: Some([1; 16]),
+            file_id: [2; 16],
+            file_length: subtitle.len() as u64,
+            slice_size: 4096,
+            slice_md5: vec![],
+            slice_crc32: vec![],
+            file_md5: [3; 16],
+            md5_16k: [4; 16],
+        });
+        let stale = (source.0, source.1 - 1);
+        assert!(writer.read(&repaired, Some(stale)).await.is_err());
+        let mut retry = job();
+        retry.repair_source = Some(source);
+        retry.files[1].meta = &repaired;
+        let written = writer.hand_off(retry).await.unwrap();
+        assert_eq!(fs::read(root.join("s1/a.en.srt")).unwrap(), subtitle);
+        writer.discard(&written);
 
         // Only what still holds what we wrote goes; the job behind these rows is gone.
         let written = writer.hand_off(job()).await.unwrap();
@@ -717,6 +840,7 @@ mod tests {
         let written = writer
             .hand_off(HandoffJob {
                 job: JobId::new(),
+                repair_source: None,
                 category: "tv",
                 folder: "job",
                 kinds: &[media::Kind::Video],

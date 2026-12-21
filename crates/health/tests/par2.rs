@@ -2,7 +2,7 @@
 use infinidysk_core::{Par2Proof, Segment, Segments};
 use infinidysk_health::par2::{Budget, Error, Outcome, Plan, Source};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_par2::repair::{Limits, RecoverySet};
+use infinidysk_par2::fork_repair::{Limits, RecoverySet};
 use infinidysk_testkit::{Article, LoopbackServer, post};
 use std::{sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
@@ -44,6 +44,7 @@ fn setup(budget: Budget, remove: bool) -> (Plan, Vec<Article>, RecoverySet) {
         sources.push(Source {
             segments: ranges,
             proof: Par2Proof {
+                set_id: None,
                 file_length: file.length,
                 file_md5: file.hash,
                 md5_16k: file.hash_16k,
@@ -206,6 +207,7 @@ fn partial_or_untrusted_import_ranges_do_not_become_repair_bindings() {
         .map(|f| Source {
             segments: Segments::default(),
             proof: Par2Proof {
+                set_id: None,
                 file_length: f.length,
                 file_md5: f.hash,
                 md5_16k: f.hash_16k,
@@ -297,6 +299,7 @@ fn large_slices_reserve_for_actual_damage_and_cancel_errors_have_one_public_outc
             ..Segments::default()
         },
         proof: Par2Proof {
+            set_id: None,
             file_id: id,
             file_md5: [0; 16],
             md5_16k: [0; 16],
@@ -320,7 +323,7 @@ fn large_slices_reserve_for_actual_damage_and_cancel_errors_have_one_public_outc
         "one damaged large slice fits; eight is a policy ceiling, not a reservation"
     );
     assert!(matches!(
-        Error::from(infinidysk_par2::repair::Error::Cancelled),
+        Error::from(infinidysk_par2::fork_repair::Error::Cancelled),
         Error::Cancelled
     ));
 }
@@ -389,7 +392,7 @@ async fn complete_articles_roundtrip_through_the_durable_store_after_whole_file_
         .await
         .expect("atomic verified publication");
     let reader = Client::new([]);
-    assert!(reader.set_repairs(store.clone()));
+    assert!(reader.set_fork_repairs(store.clone()));
     for (id, bytes) in expected {
         assert_eq!(
             reader
@@ -461,7 +464,7 @@ async fn changed_healthy_bytes_in_a_mixed_article_cannot_be_published() {
     let next = Mutex::new(Some(provider(&changed_server, &downloads)));
     let weak = Arc::downgrade(&client);
     let completed = AtomicUsize::new(0);
-    client.set_sink(Box::new(move |_, _, _, _, _| {
+    client.set_revision_sink(Box::new(move |_, _, _, _, _| {
         // One BODY was a missing article. Switch after the final successful BODY
         // of the original verification, before mixed-article assembly reads.
         if completed.fetch_add(1, Ordering::SeqCst) + 1 == requests - 1 {
@@ -503,6 +506,7 @@ fn discovery_fixture(missing: &[usize]) -> DiscoveryFixture {
             anchors.push(Anchor {
                 ids: ids[3..5].to_vec(),
                 proof: Par2Proof {
+                    set_id: None,
                     file_length: file.length,
                     file_md5: file.hash,
                     md5_16k: file.hash_16k,
@@ -575,6 +579,154 @@ async fn discovery_binds_partial_imported_id_spans_and_infers_only_exact_single_
     }
     assert_eq!(downloads.available_permits(), 8);
 }
+#[tokio::test]
+async fn geometry_can_finish_after_the_prefix_binding_deadline() {
+    use infinidysk_health::par2::{DiscoveryBudget, discover_with_spans};
+    let fixture = discovery_fixture(&[6]);
+    let slow_article = fixture.posts[0].ids[10].clone();
+    let source_spans = vec![fixture.posts[0].ids[3..8].to_vec()];
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    server.stall_article(&slow_article, 1, Duration::from_secs(2));
+    let budget = DiscoveryBudget {
+        binding_timeout: Duration::from_secs(1),
+        ..DiscoveryBudget::default()
+    };
+    let started = tokio::time::Instant::now();
+    discover_with_spans(
+        client,
+        fixture.posts,
+        Vec::new(),
+        source_spans,
+        budget,
+        CancellationToken::new(),
+    )
+    .await
+    .expect("a slow data article is part of geometry, not prefix binding");
+    assert!(started.elapsed() > budget.binding_timeout);
+    assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn discovery_does_not_rescan_an_exact_trusted_post_before_repair() {
+    use infinidysk_health::par2::{ArticleOutcome, DiscoveryBudget, discover_with_geometry};
+    let fixture = discovery_fixture(&[6]);
+    let ids = &fixture.posts[0].ids;
+    let decoded = data(100_000);
+    let segments = Segments {
+        items: ids
+            .iter()
+            .zip(decoded.chunks(3000))
+            .map(|(id, bytes)| Segment {
+                id: id.clone(),
+                size: u32::try_from(bytes.len()).expect("article size"),
+                fallbacks: vec![],
+            })
+            .collect(),
+        sizes_trusted: true,
+        ..Segments::default()
+    };
+    assert_eq!(segments.items.len(), ids.len());
+    let spans = vec![ids[3..8].to_vec()];
+    let expected_requests = fixture
+        .posts
+        .iter()
+        .map(|post| post.ids.len())
+        .sum::<usize>()
+        - ids.len()
+        + (16 * 1024usize).div_ceil(3000);
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    let plan = discover_with_geometry(
+        client.clone(),
+        fixture.posts,
+        Vec::new(),
+        spans,
+        vec![segments],
+        DiscoveryBudget::default(),
+        CancellationToken::new(),
+    )
+    .await
+    .expect("verified archive binding");
+    assert_eq!(server.body_commands(), expected_requests);
+    assert!(matches!(
+        plan.execute_articles(client, CancellationToken::new())
+            .await,
+        Ok(ArticleOutcome::Repaired(_))
+    ));
+    assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn discovery_does_not_infer_proof_without_the_original_prefix() {
+    use infinidysk_health::par2::{DiscoveryBudget, discover_with_spans};
+    let fixture = discovery_fixture(&[1]);
+    let source_spans = vec![fixture.posts[0].ids[3..5].to_vec()];
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    assert!(matches!(
+        discover_with_spans(
+            client,
+            fixture.posts,
+            Vec::new(),
+            source_spans,
+            DiscoveryBudget::default(),
+            CancellationToken::new(),
+        )
+        .await,
+        Err(Error::Binding)
+    ));
+    assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn discovery_rejects_two_damaged_posts_matching_the_same_par2_file() {
+    use infinidysk_health::par2::{DiscoveryBudget, Posted, discover_with_spans};
+    let mut fixture = discovery_fixture(&[6]);
+    let duplicate = post("duplicate", "fixture.bin", &data(100_000), 3000);
+    let duplicate_ids: Vec<_> = duplicate
+        .iter()
+        .map(|article| article.message_id.clone())
+        .collect();
+    let source_spans = vec![
+        fixture.posts[0].ids[3..8].to_vec(),
+        duplicate_ids[3..8].to_vec(),
+    ];
+    fixture.posts.push(Posted {
+        ids: duplicate_ids,
+        recovery_hint: false,
+    });
+    fixture.articles.extend(
+        duplicate
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, article)| (index != 6).then_some(article)),
+    );
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    assert!(matches!(
+        discover_with_spans(
+            client,
+            fixture.posts,
+            Vec::new(),
+            source_spans,
+            DiscoveryBudget::default(),
+            CancellationToken::new(),
+        )
+        .await,
+        Err(Error::Binding)
+    ));
+    assert_eq!(downloads.available_permits(), 8);
+}
+
 #[tokio::test]
 async fn discovery_refuses_consecutive_unknown_ranges_instead_of_dividing_them() {
     use infinidysk_health::par2::{DiscoveryBudget, discover};
@@ -856,4 +1008,268 @@ async fn discovery_preserves_nonuniform_article_ranges_instead_of_assuming_a_chu
         }
     }
     assert!(restored_missing);
+}
+
+fn discovery_scratch() -> std::fs::File {
+    let path = std::env::temp_dir().join(format!("par2-buffer-test-{}", uuid::Uuid::new_v4()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("temporary file");
+    std::fs::remove_file(&path).expect("unlink temporary file");
+
+    file
+}
+
+#[tokio::test]
+async fn buffered_repair_reads_each_posted_article_once_and_recovers_the_original_bytes() {
+    use infinidysk_health::par2::{
+        ArticleOutcome, DiscoveryBudget, DiscoveryInput, discover_buffered,
+    };
+
+    let fixture = discovery_fixture(&[6]);
+    let requests = fixture
+        .posts
+        .iter()
+        .map(|post| post.ids.len())
+        .sum::<usize>();
+    let source_spans = vec![fixture.posts[0].ids[3..8].to_vec()];
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    let plan = discover_buffered(
+        client.clone(),
+        DiscoveryInput {
+            posts: fixture.posts,
+            anchors: Vec::new(),
+            source_spans,
+            trusted: Vec::new(),
+        },
+        DiscoveryBudget {
+            requests: requests + 1,
+            ..DiscoveryBudget::default()
+        },
+        CancellationToken::new(),
+        discovery_scratch(),
+        2_000_000,
+    )
+    .await
+    .expect("checked article snapshot");
+    assert_eq!(server.body_commands(), requests);
+
+    let ArticleOutcome::Repaired(articles) = plan
+        .execute_articles(client, CancellationToken::new())
+        .await
+        .expect("repair within the original request allowance")
+    else {
+        panic!("repair expected");
+    };
+    assert!(!articles.is_empty());
+    for article in articles {
+        let (_, body, _) = article.into_parts();
+        let original = data(usize::try_from(body.file_size).expect("size"));
+        let offset = usize::try_from(body.offset).expect("offset");
+        assert_eq!(
+            body.data.as_ref(),
+            &original[offset..offset + body.data.len()]
+        );
+    }
+    assert_eq!(
+        server.body_commands(),
+        requests,
+        "verification used the snapshot"
+    );
+    assert_eq!(downloads.available_permits(), 8);
+}
+
+#[tokio::test]
+async fn buffered_discovery_stops_when_post_lengths_cannot_cover_the_set() {
+    use infinidysk_health::par2::{DiscoveryBudget, DiscoveryInput, Posted, discover_buffered};
+
+    let mut fixture = discovery_fixture(&[]);
+    fixture.posts.remove(1);
+    let extra = post("unrelated", "fixture.bin", &data(60_000), 3000);
+    fixture.posts.push(Posted {
+        ids: extra.iter().map(|part| part.message_id.clone()).collect(),
+        recovery_hint: false,
+    });
+    fixture.articles.extend(extra);
+    let recovery_requests = fixture.posts[1].ids.len();
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, _) = provider_client(&server);
+
+    assert!(matches!(
+        discover_buffered(
+            client,
+            DiscoveryInput {
+                posts: fixture.posts,
+                anchors: fixture.anchors,
+                source_spans: vec![],
+                trusted: vec![],
+            },
+            DiscoveryBudget::default(),
+            CancellationToken::new(),
+            discovery_scratch(),
+            2_000_000,
+        )
+        .await,
+        Err(Error::Binding)
+    ));
+    let prefix_requests = (16 * 1024usize).div_ceil(3000);
+    assert_eq!(
+        server.body_commands(),
+        recovery_requests + 2 * prefix_requests
+    );
+}
+
+#[tokio::test]
+async fn buffered_discovery_keeps_alternative_postings_for_unbound_sources() {
+    use infinidysk_health::par2::{DiscoveryBudget, DiscoveryInput, Posted, discover_buffered};
+
+    let mut fixture = discovery_fixture(&[]);
+    let damaged = post("damaged-copy", "fixture.bin", &data(8192), 1500);
+    fixture.posts.insert(
+        0,
+        Posted {
+            ids: damaged.iter().map(|part| part.message_id.clone()).collect(),
+            recovery_hint: false,
+        },
+    );
+    fixture.articles.extend(
+        damaged
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, part)| (index != 1 && index != 2).then_some(part)),
+    );
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, _) = provider_client(&server);
+
+    let plan = discover_buffered(
+        client.clone(),
+        DiscoveryInput {
+            posts: fixture.posts,
+            anchors: fixture.anchors,
+            source_spans: vec![],
+            trusted: vec![],
+        },
+        DiscoveryBudget::default(),
+        CancellationToken::new(),
+        discovery_scratch(),
+        2_000_000,
+    )
+    .await
+    .expect("the intact posting can bind the unanchored source");
+    assert!(matches!(
+        plan.execute_articles(client, CancellationToken::new())
+            .await,
+        Ok(infinidysk_health::par2::ArticleOutcome::Healthy)
+    ));
+}
+
+#[tokio::test]
+async fn buffered_discovery_allows_adjacent_misses_with_trusted_geometry() {
+    use infinidysk_health::par2::{
+        ArticleOutcome, DiscoveryBudget, DiscoveryInput, discover_buffered,
+    };
+
+    let fixture = discovery_fixture(&[6, 7]);
+    let ids = &fixture.posts[0].ids;
+    let source_spans = vec![ids.clone()];
+    let geometry = Segments {
+        items: ids
+            .iter()
+            .zip(data(100_000).chunks(3000))
+            .map(|(id, bytes)| Segment {
+                id: id.clone(),
+                size: u32::try_from(bytes.len()).expect("article size"),
+                fallbacks: vec![],
+            })
+            .collect(),
+        sizes_trusted: true,
+        ..Segments::default()
+    };
+    let server = LoopbackServer::start(fixture.articles)
+        .await
+        .expect("server");
+    let (client, _) = provider_client(&server);
+    let mut budget = DiscoveryBudget::default();
+    budget.execution.reconstruction.missing = 2;
+    let plan = discover_buffered(
+        client.clone(),
+        DiscoveryInput {
+            posts: fixture.posts,
+            anchors: vec![],
+            source_spans,
+            trusted: vec![geometry],
+        },
+        budget,
+        CancellationToken::new(),
+        discovery_scratch(),
+        2_000_000,
+    )
+    .await
+    .expect("trusted geometry places both missing articles");
+
+    let ArticleOutcome::Repaired(articles) = plan
+        .execute_articles(client, CancellationToken::new())
+        .await
+        .expect("repair adjacent missing articles")
+    else {
+        panic!("repair expected");
+    };
+    let mut offsets: Vec<_> = articles
+        .into_iter()
+        .map(|article| article.into_parts().1.offset)
+        .collect();
+    offsets.sort_unstable();
+    assert_eq!(offsets, [15_000, 18_000, 21_000, 24_000]);
+}
+
+#[tokio::test]
+async fn oversized_recovery_set_fails_before_scanning_the_whole_volume() {
+    use infinidysk_health::par2::{DiscoveryBudget, Posted, discover};
+    let mut discovery = discovery_fixture(&[1]);
+    let oversized = fixture("set.vol0+3.par2");
+    let mut recovery = post("oversized-recovery", "oversized.par2", &oversized, 113);
+    assert!(!recovery.is_empty());
+    let header = format!("size={}", oversized.len()).into_bytes();
+    let wire = &mut recovery[0].wire;
+    let at = wire
+        .windows(header.len())
+        .position(|window| window == header)
+        .expect("yEnc size header");
+    wire.splice(at..at + header.len(), b"size=600000000".iter().copied());
+    let ids: Vec<_> = recovery
+        .iter()
+        .map(|article| article.message_id.clone())
+        .collect();
+    discovery.posts.push(Posted {
+        ids,
+        recovery_hint: true,
+    });
+    discovery.articles.extend(recovery);
+    let server = LoopbackServer::start(discovery.articles)
+        .await
+        .expect("server");
+    let (client, downloads) = provider_client(&server);
+    assert!(matches!(
+        discover(
+            client,
+            discovery.posts,
+            discovery.anchors,
+            DiscoveryBudget::default(),
+            CancellationToken::new(),
+        )
+        .await,
+        Err(Error::Budget)
+    ));
+    assert_eq!(server.body_commands(), 1);
+    assert_eq!(downloads.available_permits(), 8);
 }

@@ -1,19 +1,24 @@
 //! Bounded provider-facing PAR2 execution. Discovery and durable publication remain
-//! separate: only complete, imported range bindings are accepted here, and this
-//! executor returns a whole-file proof without modifying source/cache state.
+//! separate. Execution uses complete source bindings and returns a whole-file
+//! proof without changing source or cache state.
 mod articles;
 mod discovery;
+mod scratch;
 pub use articles::{ArticleOutcome, ArticleProof, VerifiedArticle};
-pub use discovery::{Anchor, DiscoveryBudget, Posted, discover};
+pub use discovery::{
+    Anchor, DiscoveryBudget, DiscoveryInput, Posted, discover, discover_buffered,
+    discover_with_geometry, discover_with_spans,
+};
 
+use scratch::Scratch;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use infinidysk_core::{Par2Proof, Segments};
 use infinidysk_nntp::{BodyExpectation, Client, Lane, Workload};
-use infinidysk_par2::repair::{
-    self, Inspection, Limits, Reconstructor, RecoveryReader, RecoverySet, Verification,
+use infinidysk_par2::fork_repair::{
+    self as repair, Inspection, Limits, Reconstructor, RecoveryReader, RecoverySet, Verification,
     VerifiedRepair,
 };
 use tokio_util::sync::CancellationToken;
@@ -38,6 +43,14 @@ pub enum Error {
     Changed,
     #[error("PAR2 source discovery exceeded its time allowance")]
     DiscoveryTimeout,
+    #[error("PAR2 article geometry verification exceeded its time allowance")]
+    GeometryTimeout,
+    #[error("PAR2 repair exceeded the whole-attempt deadline")]
+    AttemptTimeout,
+    #[error("Temporary PAR2 storage could not be read or written")]
+    Scratch(#[from] std::io::Error),
+    #[error("Temporary PAR2 storage reached its capacity allowance")]
+    ScratchCapacity,
     #[error("PAR2 execution cancelled")]
     Cancelled,
     #[error("PAR2 CPU worker failed")]
@@ -68,9 +81,8 @@ pub struct Source {
 pub struct Budget {
     pub reconstruction: Limits,
     pub requests: usize,
-    /// Returned decoded bytes across inspection, reduction, final verification
-    /// and bounded complete-article assembly.
-    /// This is an execution allowance, not a provider wire-byte counter.
+    /// Decoded bytes requested from providers across execution and article
+    /// assembly. Reads from temporary storage do not spend this allowance.
     pub read_bytes: u64,
 }
 impl Default for Budget {
@@ -128,6 +140,7 @@ pub struct Plan {
     sources: Vec<Bound>,
     volumes: Vec<Bound>,
     budget: Budget,
+    scratch: Option<Scratch>,
 }
 impl Plan {
     pub fn new(
@@ -246,16 +259,17 @@ impl Plan {
         // A missing-slice policy is a ceiling, not an up-front reservation for
         // eight damaged slices. Preflight the minimum workable plan here; the
         // census later checks the actual missing count before recovery reads.
-        Reconstructor::new(set.clone(), &[0], budget.reconstruction)?;
+        Reconstructor::workspace(&set, 1, budget.reconstruction)?;
         Ok(Self {
             set,
             sources: bound,
             volumes,
             budget,
+            scratch: None,
         })
     }
     pub async fn execute(
-        self,
+        mut self,
         client: Arc<Client>,
         cancel: CancellationToken,
     ) -> Result<Outcome, Error> {
@@ -264,7 +278,7 @@ impl Plan {
             .map(|(outcome, _)| outcome)
     }
     async fn execute_with_reads(
-        &self,
+        &mut self,
         client: Arc<Client>,
         cancel: CancellationToken,
     ) -> Result<(Outcome, Reads), Error> {
@@ -276,6 +290,7 @@ impl Plan {
             budget: self.budget,
             last: None,
             lane: Lane::default(),
+            scratch: self.scratch.take(),
         };
         let mut inspection = Inspection::new(self.set.clone(), self.budget.reconstruction.missing)?;
         for (index, at) in self.set.locations().iter().enumerate() {
@@ -314,7 +329,7 @@ impl Plan {
         if missing.is_empty() {
             return Ok((Outcome::Healthy, reads));
         }
-        let mut recon = Reconstructor::new(self.set.clone(), &missing, self.budget.reconstruction)?;
+        let mut recon = Reconstructor::new(&self.set, &missing, self.budget.reconstruction)?;
         reads.last = None;
         for volume in &self.volumes {
             let mut reader =
@@ -329,7 +344,7 @@ impl Plan {
                         &bytes,
                         || token.is_cancelled(),
                         |row| {
-                            recon.offer(row)?;
+                            recon.offer_cancellable(row, || token.is_cancelled())?;
                             Ok(!recon.ready())
                         },
                     )?;
@@ -348,7 +363,7 @@ impl Plan {
                 reader.finish(
                     || token.is_cancelled(),
                     |row| {
-                        recon.offer(row)?;
+                        recon.offer_cancellable(row, || token.is_cancelled())?;
                         Ok(!recon.ready())
                     },
                 )?;
@@ -428,6 +443,7 @@ struct Reads {
     bytes: u64,
     budget: Budget,
     last: Option<Remembered>,
+    scratch: Option<Scratch>,
 }
 struct Remembered {
     id: String,
@@ -453,6 +469,35 @@ impl Reads {
         {
             return Ok(last.bytes.clone());
         }
+        let offset = source.offsets[index];
+        let file_size = source.segments.size();
+        let cached = if let Some(scratch) = &self.scratch {
+            scratch
+                .get(&segment.id, offset, segment.size, file_size)
+                .await?
+        } else {
+            None
+        };
+        let bytes = if let Some(bytes) = cached {
+            bytes
+        } else {
+            self.fetch(source, index).await?
+        };
+        if self.cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        self.last = Some(Remembered {
+            id: segment.id.clone(),
+            offset,
+            file_size,
+            size: segment.size,
+            bytes: bytes.clone(),
+        });
+        Ok(bytes)
+    }
+
+    async fn fetch(&mut self, source: &Bound, index: usize) -> Result<Option<Bytes>, Error> {
+        let segment = &source.segments.items[index];
         self.requests = self
             .requests
             .checked_add(1)
@@ -473,8 +518,8 @@ impl Reads {
                 ..BodyExpectation::default()
             }) => result,
         };
-        let bytes = match body {
-            Ok(body) => Some(body.data),
+        let body = match body {
+            Ok(body) => Some(body),
             Err(
                 infinidysk_nntp::Error::NotFound
                 | infinidysk_nntp::Error::CrcMismatch { .. }
@@ -482,14 +527,10 @@ impl Reads {
             ) => None,
             Err(error) => return Err(Error::Provider(error)),
         };
-        self.last = Some(Remembered {
-            id: segment.id.clone(),
-            offset: source.offsets[index],
-            file_size: source.segments.size(),
-            size: segment.size,
-            bytes: bytes.clone(),
-        });
-        Ok(bytes)
+        if let Some(scratch) = &mut self.scratch {
+            scratch.record(&segment.id, body.as_ref()).await?;
+        }
+        Ok(body.map(|body| body.data))
     }
     async fn slice(
         &mut self,

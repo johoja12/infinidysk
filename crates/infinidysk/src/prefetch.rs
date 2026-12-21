@@ -35,8 +35,18 @@ pub struct View {
     pub queue: Status,
     pub followup: followups::Snapshot,
     pub names: std::collections::HashMap<Uuid, String>,
+    pub health_checks: std::collections::BTreeMap<Uuid, WarmingHealthCheck>,
 }
-#[utoipa::path(get,operation_id="prefetch_status",path="/api/v1/prefetch",responses((status=200,body=View)))]
+#[derive(Serialize, ToSchema)]
+#[schema(as = PrefetchHealthCheck)]
+pub struct WarmingHealthCheck {
+    file_name: String,
+    checked_at: i64,
+    result: crate::admin::CheckResult,
+    repair: crate::admin::CheckRepair,
+    verified_repair: bool,
+}
+#[utoipa::path(get,operation_id="prefetch_status", tag = "library", summary = "Read the warming queue",path="/api/v1/prefetch",responses((status=200,body=View)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Json<View> {
     let mut queue = admin.prefetch.status().await;
     let recovered = admin
@@ -76,6 +86,34 @@ pub async fn status(State(admin): State<Arc<Admin>>) -> Json<View> {
     let mut ids: Vec<Uuid> = jobs.iter().map(|j| j.item).collect();
     ids.sort_unstable();
     ids.dedup();
+    let health_checks = admin
+        .vfs
+        .db()
+        .latest_item_checks(&ids)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|check| {
+            (
+                check.item_id.0,
+                WarmingHealthCheck {
+                    file_name: check.path.rsplit('/').next().unwrap_or_default().to_owned(),
+                    checked_at: check.created_at,
+                    result: check.result.into(),
+                    repair: check.repair.into(),
+                    verified_repair: check.message.as_deref()
+                        == Some(infinidysk_health::VERIFIED_REPAIR),
+                },
+            )
+        })
+        .collect();
+    let followup = admin
+        .prefetch_followups
+        .snapshot(Arc::clone(&admin), jobs)
+        .await;
+    ids.extend(followup.entries.iter().filter_map(|r| r.replacement_item));
+    ids.sort_unstable();
+    ids.dedup();
     let names = admin
         .vfs
         .db()
@@ -84,17 +122,14 @@ pub async fn status(State(admin): State<Arc<Admin>>) -> Json<View> {
         .unwrap_or_default()
         .into_iter()
         .collect();
-    let followup = admin
-        .prefetch_followups
-        .snapshot(Arc::clone(&admin), jobs)
-        .await;
     Json(View {
         queue,
         followup,
         names,
+        health_checks,
     })
 }
-#[utoipa::path(post,operation_id="prefetch_enqueue",path="/api/v1/prefetch",request_body=Request,responses((status=200,body=Job)))]
+#[utoipa::path(post,operation_id="prefetch_enqueue", tag = "library", summary = "Queue a file for warming",path="/api/v1/prefetch",request_body=Request,responses((status=200,body=Job)))]
 pub async fn enqueue(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<Request>,
@@ -131,7 +166,7 @@ pub async fn enqueue(
 pub struct Pause {
     pub paused: bool,
 }
-#[utoipa::path(post,operation_id="prefetch_pause",path="/api/v1/prefetch/pause",request_body=Pause,responses((status=200)))]
+#[utoipa::path(post,operation_id="prefetch_pause", tag = "library", summary = "Pause or resume warming",path="/api/v1/prefetch/pause",request_body=Pause,responses((status=200)))]
 pub async fn pause(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<Pause>,
@@ -147,7 +182,7 @@ pub async fn pause(
 pub struct Control {
     pub operation: Operation,
 }
-#[utoipa::path(post,operation_id="prefetch_control",path="/api/v1/prefetch/{id}",params(("id"=Uuid,Path)),request_body=Control,responses((status=200)))]
+#[utoipa::path(post,operation_id="prefetch_control", tag = "library", summary = "Change a warming job",path="/api/v1/prefetch/{id}",params(("id"=Uuid,Path)),request_body=Control,responses((status=200)))]
 pub async fn control(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,

@@ -106,7 +106,7 @@ fn walk(root: &Path, known: &Known, cancel: &CancellationToken) -> io::Result<Ve
                 {
                     pending.push((path, depth + 1));
                 }
-            } else if let Some(link) = classify(&path, &meta, known) {
+            } else if let Some(link) = classify(&path, &meta, known)? {
                 path_bytes = path_bytes.saturating_add(link.pointer.text().len());
                 if found.len() >= MAX_LINKS || path_bytes > MAX_PATH_BYTES {
                     return Err(io::Error::other("library snapshot exceeds memory bound"));
@@ -136,6 +136,25 @@ fn protected(settings: &Settings, mounts: &[String]) -> Vec<PathBuf> {
     paths.dedup();
     paths
 }
+enum Tick {
+    Idle,
+    Busy,
+    Worked,
+}
+impl Tick {
+    async fn wait(self, wake: &tokio::sync::Notify) {
+        let pause = match self {
+            Self::Idle => Duration::from_secs(60),
+            // A read may close immediately after admission was checked. Retry
+            // promptly while keeping the same playback/import guard in place.
+            Self::Busy => Duration::from_secs(1),
+            // Slices already bound work and check foreground admission. Continue
+            // through that guard instead of adding five idle seconds per slice.
+            Self::Worked => return,
+        };
+        tokio::select! { ()=wake.notified()=>{}, ()=tokio::time::sleep(pause)=>{} }
+    }
+}
 impl Library {
     /// Read-side catalogue requests do not canonicalize or inspect NAS paths.
     async fn catalogue_known(&self, settings: &Settings) -> Known {
@@ -149,26 +168,22 @@ impl Library {
         Known {
             skip: protected(settings, &mounts),
             mount_dirs: mounts,
-            keys: std::iter::once(settings.imports.strm_key.0.clone())
-                .chain(previous.into_iter().map(|k| k.key))
-                .filter(|k| !k.is_empty())
-                .collect(),
-            legacy: self.legacy_accepted(),
+            mount_dir: settings.mount.dir.trim_end_matches('/').to_owned(),
+            public_url: settings.network.public_url.clone(),
+            ..self.strm_signatures(settings, previous)
         }
     }
     pub(crate) async fn run_catalogue(self: Arc<Self>) {
         loop {
-            let worked = self.catalogue_tick().await;
-            let pause = Duration::from_secs(if worked { 5 } else { 60 });
-            tokio::select! {()=self.catalogue_wake.notified()=>{},()=tokio::time::sleep(pause)=>{}}
+            self.catalogue_tick().await.wait(&self.catalogue_wake).await;
         }
     }
-    pub(super) async fn catalogue_tick(&self) -> bool {
+    async fn catalogue_tick(&self) -> Tick {
         if (self.parts.busy)() {
-            return false;
+            return Tick::Busy;
         }
         let Ok(_scan) = self.catalogue_scan.try_lock() else {
-            return false;
+            return Tick::Idle;
         };
         let settings = self.settings().await;
         let configured: Vec<_> = settings
@@ -177,11 +192,11 @@ impl Library {
             .map(|dir| dir.path.clone())
             .collect();
         if self.parts.db.catalogue_retain(&configured).await.is_err() {
-            return false;
+            return Tick::Idle;
         }
         let known = self.catalogue_known(&settings).await;
         let Ok(roots) = self.parts.db.catalogue_roots().await else {
-            return false;
+            return Tick::Idle;
         };
         let now = now_ms();
         let next = settings
@@ -214,7 +229,7 @@ impl Library {
                 attempted.saturating_sub(if *requested { 60_000 } else { 0 })
             });
         let Some((root, expected, _, generation, _)) = next else {
-            return false;
+            return Tick::Idle;
         };
         let cancel = CancellationToken::new();
         let _cancel_on_drop = cancel.clone().drop_guard();
@@ -242,6 +257,7 @@ impl Library {
                     .await;
             }
             Err(_) => {
+                tracing::warn!(scope=%expected,reason="storage work exceeded the scan slice deadline", "Library folder scan deferred");
                 if !self
                     .parts
                     .db
@@ -262,7 +278,7 @@ impl Library {
                 }
             }
         }
-        true
+        Tick::Worked
     }
     async fn catalogue_scan_root(
         &self,
@@ -296,6 +312,7 @@ impl Library {
                 generation,
             )
             .await?;
+        let started_at = run.started_at;
         let worker_id = run.worker.clone();
         let worker_root = root_path;
         let db = self.parts.db.clone();
@@ -325,11 +342,14 @@ impl Library {
                 .db
                 .catalogue_scan_abandon(root, &worker_id)
                 .await?;
-        } else if !(self.parts.busy)() {
-            self.parts
+        } else if !(self.parts.busy)()
+            && self
+                .parts
                 .db
                 .catalogue_scan_publish(root, expected, &worker_id, now_ms())
-                .await?;
+                .await?
+        {
+            tracing::info!(scope=%expected,wall_ms=now_ms().saturating_sub(started_at).max(0),"Library folder scan completed");
         }
         drop(config);
         Ok(())
@@ -393,7 +413,7 @@ pub(crate) async fn roots(admin: &Admin) -> Result<Vec<RootView>, Fail> {
         })
         .collect())
 }
-#[utoipa::path(get,operation_id="library_catalogue_roots",path="/api/v1/library/catalogue",responses((status=200,body=Vec<RootView>)))]
+#[utoipa::path(get,operation_id="library_catalogue_roots", tag = "library", summary = "List indexed library roots",path="/api/v1/library/catalogue",responses((status=200,body=Vec<RootView>)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Result<Json<Vec<RootView>>, Fail> {
     Ok(Json(roots(&admin).await?))
 }
@@ -402,7 +422,7 @@ pub async fn status(State(admin): State<Arc<Admin>>) -> Result<Json<Vec<RootView
 pub struct Refresh {
     pub root: Option<String>,
 }
-#[utoipa::path(post,operation_id="library_catalogue_refresh",path="/api/v1/library/catalogue",request_body=Refresh,responses((status=200)))]
+#[utoipa::path(post,operation_id="library_catalogue_refresh", tag = "library", summary = "Refresh a library index",path="/api/v1/library/catalogue",request_body=Refresh,responses((status=200)))]
 pub async fn refresh(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<Refresh>,
@@ -449,7 +469,7 @@ pub struct GroupView {
     pub unavailable: u64,
     pub stale: bool,
 }
-#[utoipa::path(get,operation_id="library_catalogue_groups",path="/api/v1/library/catalogue/groups",params(Browse),responses((status=200,body=Vec<GroupView>)))]
+#[utoipa::path(get,operation_id="library_catalogue_groups", tag = "library", summary = "List indexed library groups",path="/api/v1/library/catalogue/groups",params(Browse),responses((status=200,body=Vec<GroupView>)))]
 pub async fn groups(
     State(admin): State<Arc<Admin>>,
     Query(q): Query<Browse>,
@@ -505,7 +525,7 @@ impl FileView {
         }
     }
 }
-#[utoipa::path(get,operation_id="library_catalogue_files",path="/api/v1/library/catalogue/files",params(Browse),responses((status=200,body=Vec<FileView>)))]
+#[utoipa::path(get,operation_id="library_catalogue_files", tag = "library", summary = "List indexed library files",path="/api/v1/library/catalogue/files",params(Browse),responses((status=200,body=Vec<FileView>)))]
 pub async fn files(
     State(admin): State<Arc<Admin>>,
     Query(q): Query<Browse>,
@@ -537,6 +557,20 @@ pub async fn files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_scan_retries_promptly_without_waiting_for_the_idle_poll() {
+        let wake = tokio::sync::Notify::new();
+        let started = tokio::time::Instant::now();
+        Tick::Busy.wait(&wake).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        // Idle polling remains slow, but an explicit refresh wakes it immediately.
+        wake.notify_one();
+        Tick::Idle.wait(&wake).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+        Tick::Worked.wait(&wake).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
     use infinidysk_core::ItemId;
     #[test]
     fn bounded_walk_recognizes_exact_pointers_and_does_not_follow_directory_links() {
@@ -549,6 +583,7 @@ mod tests {
             keys: vec!["key".into()],
             legacy: false,
             skip: vec![dir.join("skip")],
+            ..Known::default()
         };
         std::os::unix::fs::symlink(
             format!("/known-mount/{}", id.ids_path()),
@@ -583,6 +618,7 @@ mod tests {
             keys: vec!["key".into()],
             legacy: false,
             skip: vec![],
+            ..Known::default()
         };
         let original = scope("/library", &settings, &known).unwrap();
         known.keys.push("other".into());

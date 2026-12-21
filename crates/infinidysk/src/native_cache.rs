@@ -104,6 +104,12 @@ impl LegacyReader {
     }
 }
 impl infinidysk_native_cache::legacy::Reader for LegacyReader {
+    fn original_generation<'a>(
+        &'a self,
+        key: &'a infinidysk_native_cache::Key,
+    ) -> infinidysk_native_cache::legacy::GenerationFuture<'a> {
+        Box::pin(Self::original_generation(self, key))
+    }
     fn catalogue(&self) -> Option<&infinidysk_native_cache::legacy::Legacy> {
         Some(&self.legacy)
     }
@@ -233,7 +239,7 @@ fn fail(error: &infinidysk_native_cache::Error) -> Fail {
     tracing::warn!(reason=%error,"native cache operation failed");
     Fail::Unavailable("Native cache operation failed; check storage status".to_owned())
 }
-#[utoipa::path(get,operation_id="native_cache_status",path="/api/v1/native-cache",responses((status=200,body=Status)))]
+#[utoipa::path(get,operation_id="native_cache_status", tag = "status", summary = "Read native cache status",path="/api/v1/native-cache",responses((status=200,body=Status)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Result<Json<Status>, Fail> {
     let stats = match admin.vfs.native_cache() {
         Some(cache) => Some(cache.stats().await.map_err(|e| fail(&e))?),
@@ -256,7 +262,7 @@ pub struct Page {
     pub offset: Option<u32>,
     pub limit: Option<u32>,
 }
-#[utoipa::path(get,operation_id="native_cache_files",path="/api/v1/native-cache/files",params(Page),responses((status=200,body=Vec<Entry>)))]
+#[utoipa::path(get,operation_id="native_cache_files", tag = "status", summary = "List files in the native cache",path="/api/v1/native-cache/files",params(Page),responses((status=200,body=Vec<Entry>)))]
 pub async fn files(
     State(admin): State<Arc<Admin>>,
     Query(page): Query<Page>,
@@ -283,7 +289,7 @@ pub enum Operation {
     Unpin,
     Evict,
 }
-#[utoipa::path(post,operation_id="native_cache_action",path="/api/v1/native-cache/files",request_body=Action,responses((status=200,body=bool)))]
+#[utoipa::path(post,operation_id="native_cache_action", tag = "status", summary = "Change protection for a native cache file",path="/api/v1/native-cache/files",request_body=Action,responses((status=200,body=bool)))]
 pub async fn action(
     State(admin): State<Arc<Admin>>,
     Json(action): Json<Action>,
@@ -300,7 +306,7 @@ pub async fn action(
         Operation::Evict => cache.evict(&key, "manual").await.map_err(|e| fail(&e))?,
     }))
 }
-#[utoipa::path(post,operation_id="native_cache_coverage",path="/api/v1/native-cache/coverage",request_body=Entry,responses((status=200,body=Vec<Coverage>)))]
+#[utoipa::path(post,operation_id="native_cache_coverage", tag = "status", summary = "Read byte coverage for native cache files",path="/api/v1/native-cache/coverage",request_body=Entry,responses((status=200,body=Vec<Coverage>)))]
 pub async fn coverage(
     State(admin): State<Arc<Admin>>,
     Json(entry): Json<Entry>,
@@ -341,8 +347,16 @@ impl Default for LegacyCursor {
 #[schema(as = LegacyCacheImport)]
 pub struct LegacyImport {
     /// Offline/checkpointed 1.x native metadata directory, containing both ledgers.
+    #[serde(default)]
     pub metadata_path: String,
+    #[serde(default)]
     pub folders: Vec<infinidysk_native_cache::legacy::Folder>,
+    /// Reuse the running store and its owner locks instead of opening an offline store.
+    #[serde(default)]
+    pub use_running: bool,
+    /// Restrict the entire cursor walk to one configured source folder.
+    #[serde(default)]
+    pub source_folder: Option<String>,
     #[serde(default)]
     pub cursor: LegacyCursor,
 }
@@ -356,25 +370,53 @@ pub struct LegacyReport {
     pub rejected_blocks: u32,
     pub paused: bool,
 }
-#[utoipa::path(post,operation_id="native_cache_import_legacy",path="/api/v1/native-cache/import-legacy",request_body=LegacyImport,responses((status=200,body=LegacyReport)))]
+#[utoipa::path(post,operation_id="native_cache_import_legacy", tag = "status", summary = "Import the legacy cache catalogue",path="/api/v1/native-cache/import-legacy",request_body=LegacyImport,responses((status=200,body=LegacyReport)))]
 pub async fn import_legacy(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<LegacyImport>,
 ) -> Result<Json<LegacyReport>, Fail> {
     use infinidysk_native_cache::legacy::Legacy;
     let cache = admin.vfs.native_cache().ok_or_else(unavailable)?;
-    let path = std::path::Path::new(&request.metadata_path);
-    if !path.is_absolute() || request.cursor.offset < -1 || request.cursor.after_key.len() > 64 {
-        return Err(Fail::Unavailable(
-            "Legacy import needs an absolute metadata path and valid cursor".into(),
+    if request.cursor.offset < -1 || request.cursor.after_key.len() > 64 {
+        return Err(Fail::Bad("Invalid legacy import cursor".into()));
+    }
+    if !cache.can_migrate() {
+        return Err(Fail::Bad(
+            "Legacy import requires a writable v2 destination".into(),
         ));
     }
-    let legacy = Legacy::open(&path.join("catalogue.db"), &request.folders)
-        .await
-        .map_err(|e| fail(&e))?;
-    let revisions = infinidysk_import::native::Ledger::open(&path.join("repair-revisions.db"))
-        .await
-        .map_err(|_| Fail::Unavailable("Cannot read the original repair revision ledger".into()))?;
+    let (legacy, revisions) = if request.use_running {
+        if !request.metadata_path.is_empty()
+            || !request.folders.is_empty()
+            || request.source_folder.is_none()
+        {
+            return Err(Fail::Bad(
+                "Running import requires one source folder and no offline paths".into(),
+            ));
+        }
+        let legacy = cache
+            .legacy_reader()
+            .and_then(|r| r.catalogue())
+            .ok_or(Fail::NotFound)?
+            .clone();
+        (legacy, None)
+    } else {
+        let path = std::path::Path::new(&request.metadata_path);
+        if !path.is_absolute() {
+            return Err(Fail::Bad(
+                "Offline import requires an absolute metadata path".into(),
+            ));
+        }
+        let legacy = Legacy::open(&path.join("catalogue.db"), &request.folders)
+            .await
+            .map_err(|e| fail(&e))?;
+        let revisions = infinidysk_import::native::Ledger::open(&path.join("repair-revisions.db"))
+            .await
+            .map_err(|_| {
+                Fail::Unavailable("Cannot read the original repair revision ledger".into())
+            })?;
+        (legacy, Some(revisions))
+    };
     let mut report = LegacyReport {
         cursor: request.cursor,
         complete: false,
@@ -387,8 +429,16 @@ pub async fn import_legacy(
     // cursor is safe: complete blocks already published under the exact key are reused.
     let mut mapped: Option<(String, Option<infinidysk_native_cache::Key>)> = None;
     for _ in 0..16 {
+        if request.use_running && !admin.vfs.sessions().open().is_empty() {
+            report.paused = true;
+            break;
+        }
         let Some(entry) = legacy
-            .entries(&report.cursor.after_key, 1)
+            .entries_in_folder(
+                &report.cursor.after_key,
+                1,
+                request.source_folder.as_deref(),
+            )
             .await
             .map_err(|e| fail(&e))?
             .pop()
@@ -401,7 +451,7 @@ pub async fn import_legacy(
         {
             key.clone()
         } else {
-            let key = legacy_mapping(&admin, &entry, &revisions).await?;
+            let key = legacy_mapping(&admin.vfs, &entry, revisions.as_ref()).await?;
             mapped = Some((entry.key.clone(), key.clone()));
             key
         };
@@ -453,16 +503,31 @@ pub async fn import_legacy(
     Ok(Json(report))
 }
 async fn legacy_mapping(
-    admin: &Admin,
+    vfs: &infinidysk_vfs::Vfs,
     entry: &infinidysk_native_cache::legacy::Entry,
-    revisions: &infinidysk_import::native::Ledger,
+    revisions: Option<&infinidysk_import::native::Ledger>,
 ) -> Result<Option<infinidysk_native_cache::Key>, Fail> {
     let Ok(uuid) = uuid::Uuid::parse_str(&entry.item) else {
         return Ok(None);
     };
     let item = infinidysk_core::ItemId(uuid);
-    let db = admin.queue.db();
-    let Some(source) = db.import_source(item).await? else {
+    let db = vfs.db();
+    let Some(item) = db.item(item).await? else {
+        return Ok(None);
+    };
+    let key = vfs
+        .cache_key(&item)
+        .await
+        .map_err(|_| Fail::Unavailable("Cannot verify source metadata".into()))?;
+    if infinidysk_native_cache::legacy::Legacy::matches(
+        entry,
+        uuid,
+        &format!("rust-v2:{}", key.revision()),
+        key.size(),
+    ) {
+        return Ok(Some(key));
+    }
+    let Some(source) = db.import_source(infinidysk_core::ItemId(uuid)).await? else {
         return Ok(None);
     };
     let Ok(source) = serde_json::from_str::<infinidysk_import::native::Source>(&source) else {
@@ -471,14 +536,6 @@ async fn legacy_mapping(
     if source.version != 1 {
         return Ok(None);
     }
-    let Some(item) = db.item(item).await? else {
-        return Ok(None);
-    };
-    let key = admin
-        .vfs
-        .cache_key(&item)
-        .await
-        .map_err(|_| Fail::Unavailable("Cannot verify imported source metadata".into()))?;
     let Ok(fingerprint) = <[u8; 32]>::try_from(source.fingerprint.as_slice()) else {
         return Ok(None);
     };
@@ -486,9 +543,24 @@ async fn legacy_mapping(
     if original != key {
         return Ok(None);
     }
-    let generation = source.generation(revisions).await.map_err(|_| {
-        Fail::Unavailable("Cannot verify the original repair revision ledger".into())
-    })?;
+    let generation = if let Some(revisions) = revisions {
+        source.generation(revisions).await.map_err(|_| {
+            Fail::Unavailable("Cannot verify the original repair revision ledger".into())
+        })?
+    } else {
+        let reader = vfs
+            .native_cache()
+            .and_then(|c| c.legacy_reader())
+            .ok_or(Fail::NotFound)?;
+        let Some(generation) = reader
+            .original_generation(&key)
+            .await
+            .map_err(|e| fail(&e))?
+        else {
+            return Ok(None);
+        };
+        generation
+    };
     Ok(
         infinidysk_native_cache::legacy::Legacy::matches(entry, uuid, &generation, source.size)
             .then_some(key),
@@ -503,7 +575,7 @@ pub struct EvictionPage {
     pub reason: Option<String>,
     pub search: Option<String>,
 }
-#[utoipa::path(get,operation_id="native_cache_evictions",path="/api/v1/native-cache/evictions",params(EvictionPage),responses((status=200,body=Vec<infinidysk_native_cache::Eviction>)))]
+#[utoipa::path(get,operation_id="native_cache_evictions", tag = "status", summary = "List native cache evictions",path="/api/v1/native-cache/evictions",params(EvictionPage),responses((status=200,body=Vec<infinidysk_native_cache::Eviction>)))]
 pub async fn evictions(
     State(admin): State<Arc<Admin>>,
     Query(page): Query<EvictionPage>,
@@ -521,7 +593,7 @@ pub async fn evictions(
             .map_err(|e| fail(&e))?,
     ))
 }
-#[utoipa::path(get,operation_id="native_cache_diagnostics",path="/api/v1/native-cache/diagnostics",responses((status=200,body=Vec<infinidysk_native_cache::FolderDiagnostic>)))]
+#[utoipa::path(get,operation_id="native_cache_diagnostics", tag = "status", summary = "Read native cache diagnostics",path="/api/v1/native-cache/diagnostics",responses((status=200,body=Vec<infinidysk_native_cache::FolderDiagnostic>)))]
 pub async fn diagnostics(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<Vec<infinidysk_native_cache::FolderDiagnostic>>, Fail> {
@@ -541,7 +613,7 @@ pub struct ProbeRequest {
     pub after_block: u64,
     pub limit: Option<u32>,
 }
-#[utoipa::path(post,operation_id="native_cache_probe",path="/api/v1/native-cache/probe",request_body=ProbeRequest,responses((status=200,body=infinidysk_native_cache::Probe)))]
+#[utoipa::path(post,operation_id="native_cache_probe", tag = "status", summary = "Probe a native cache folder",path="/api/v1/native-cache/probe",request_body=ProbeRequest,responses((status=200,body=infinidysk_native_cache::Probe)))]
 pub async fn probe(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<ProbeRequest>,
@@ -574,7 +646,7 @@ pub struct RecoveryRequest {
     pub source: infinidysk_native_cache::RecoveryCandidate,
     pub offset: u64,
 }
-#[utoipa::path(get,operation_id="native_cache_recovery_candidates",path="/api/v1/native-cache/recovery",params(RecoveryQuery),responses((status=200,body=infinidysk_native_cache::RecoveryPage)))]
+#[utoipa::path(get,operation_id="native_cache_recovery_candidates", tag = "status", summary = "List cache recovery candidates",path="/api/v1/native-cache/recovery",params(RecoveryQuery),responses((status=200,body=infinidysk_native_cache::RecoveryPage)))]
 pub async fn recovery_candidates(
     State(admin): State<Arc<Admin>>,
     Query(query): Query<RecoveryQuery>,
@@ -587,7 +659,7 @@ pub async fn recovery_candidates(
             .map_err(|e| fail(&e))?,
     ))
 }
-#[utoipa::path(post,operation_id="native_cache_recover",path="/api/v1/native-cache/recovery",request_body=RecoveryRequest,responses((status=200,body=infinidysk_native_cache::RecoveryReport)))]
+#[utoipa::path(post,operation_id="native_cache_recover", tag = "status", summary = "Recover a native cache file",path="/api/v1/native-cache/recovery",request_body=RecoveryRequest,responses((status=200,body=infinidysk_native_cache::RecoveryReport)))]
 pub async fn recover(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<RecoveryRequest>,
@@ -631,7 +703,7 @@ pub struct LegacyBrowse {
     pub sort: Option<infinidysk_native_cache::legacy::InventorySort>,
     pub coverage: Option<infinidysk_native_cache::legacy::InventoryFilter>,
 }
-#[utoipa::path(get,operation_id="legacy_cache_inventory",path="/api/v1/native-cache/legacy",params(LegacyBrowse),responses((status=200,body=infinidysk_native_cache::legacy::Inventory)))]
+#[utoipa::path(get,operation_id="legacy_cache_inventory", tag = "status", summary = "List legacy cache files",path="/api/v1/native-cache/legacy",params(LegacyBrowse),responses((status=200,body=infinidysk_native_cache::legacy::Inventory)))]
 pub async fn legacy_inventory(
     State(admin): State<Arc<Admin>>,
     Query(q): Query<LegacyBrowse>,
@@ -709,7 +781,7 @@ pub struct LegacyAction {
     pub entry: infinidysk_native_cache::legacy::EntryIdentity,
     pub operation: Operation,
 }
-#[utoipa::path(post,operation_id="legacy_cache_action",path="/api/v1/native-cache/legacy",request_body=LegacyAction,responses((status=200,body=bool)))]
+#[utoipa::path(post,operation_id="legacy_cache_action", tag = "status", summary = "Apply an action to a legacy cache file",path="/api/v1/native-cache/legacy",request_body=LegacyAction,responses((status=200,body=bool)))]
 pub async fn legacy_action(
     State(admin): State<Arc<Admin>>,
     Json(a): Json<LegacyAction>,
@@ -738,7 +810,7 @@ pub async fn legacy_action(
     .map_err(|e| fail(&e))?;
     Ok(Json(changed))
 }
-#[utoipa::path(post,operation_id="legacy_cache_coverage",path="/api/v1/native-cache/legacy/coverage",request_body=infinidysk_native_cache::legacy::EntryIdentity,responses((status=200,body=Vec<Coverage>)))]
+#[utoipa::path(post,operation_id="legacy_cache_coverage", tag = "status", summary = "Read byte coverage for legacy cache files",path="/api/v1/native-cache/legacy/coverage",request_body=infinidysk_native_cache::legacy::EntryIdentity,responses((status=200,body=Vec<Coverage>)))]
 pub async fn legacy_coverage(
     State(admin): State<Arc<Admin>>,
     Json(id): Json<infinidysk_native_cache::legacy::EntryIdentity>,
@@ -756,7 +828,7 @@ pub async fn legacy_coverage(
     Ok(Json(legacy.coverage(&entry).await.map_err(|e| fail(&e))?))
 }
 
-#[utoipa::path(get,operation_id="legacy_cache_diagnostics",path="/api/v1/native-cache/legacy/diagnostics",responses((status=200,body=Vec<infinidysk_native_cache::legacy::StorageDiagnostic>)))]
+#[utoipa::path(get,operation_id="legacy_cache_diagnostics", tag = "status", summary = "Read legacy cache diagnostics",path="/api/v1/native-cache/legacy/diagnostics",responses((status=200,body=Vec<infinidysk_native_cache::legacy::StorageDiagnostic>)))]
 pub async fn legacy_diagnostics(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<Vec<infinidysk_native_cache::legacy::StorageDiagnostic>>, Fail> {
@@ -774,7 +846,7 @@ pub struct LegacyProbe {
     pub entry: infinidysk_native_cache::legacy::EntryIdentity,
     pub offset: u64,
 }
-#[utoipa::path(post,operation_id="legacy_cache_probe",path="/api/v1/native-cache/legacy/probe",request_body=LegacyProbe,responses((status=200,body=Option<u64>)))]
+#[utoipa::path(post,operation_id="legacy_cache_probe", tag = "status", summary = "Probe a legacy cache folder",path="/api/v1/native-cache/legacy/probe",request_body=LegacyProbe,responses((status=200,body=Option<u64>)))]
 pub async fn legacy_probe(
     State(admin): State<Arc<Admin>>,
     Json(probe): Json<LegacyProbe>,
@@ -802,7 +874,7 @@ pub struct LegacyEvictionQuery {
     pub reason: Option<String>,
     pub folder: Option<String>,
 }
-#[utoipa::path(get,operation_id="legacy_cache_evictions",path="/api/v1/native-cache/legacy/evictions",params(LegacyEvictionQuery),responses((status=200,body=infinidysk_native_cache::legacy::OriginalEvictions)))]
+#[utoipa::path(get,operation_id="legacy_cache_evictions", tag = "status", summary = "List legacy cache evictions",path="/api/v1/native-cache/legacy/evictions",params(LegacyEvictionQuery),responses((status=200,body=infinidysk_native_cache::legacy::OriginalEvictions)))]
 pub async fn legacy_evictions(
     State(admin): State<Arc<Admin>>,
     Query(q): Query<LegacyEvictionQuery>,

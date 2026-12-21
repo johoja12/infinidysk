@@ -1,5 +1,5 @@
 //! Durable automatic local repair against real SQLite, NNTP and the shared VFS.
-use infinidysk::repair::worker::{Settings, Worker};
+use infinidysk::repair::fork_worker::{Settings, Worker};
 use infinidysk_core::{
     BlobId, FileMeta, ItemId, ItemKind, NzbFile, Par2Proof, Segment, Segments, blob,
 };
@@ -7,7 +7,7 @@ use infinidysk_db::{Db, HealthState, Item, Recheck};
 use infinidysk_health::{Health, Settings as HealthSettings, UnownedAction};
 use infinidysk_native_cache::repair::{Error as StoreError, Revision, Store};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_par2::repair::RecoverySet;
+use infinidysk_par2::fork_repair::RecoverySet;
 use infinidysk_stream::{Budget, Cache};
 use infinidysk_testkit::{LoopbackServer, post};
 use infinidysk_vfs::{Delivery, Origin, Vfs};
@@ -52,6 +52,15 @@ fn file(name: &str) -> Vec<u8> {
     .expect("fixture")
 }
 async fn setup(settings: Settings, missing: bool, witness: Option<Arc<AtomicBool>>) -> Fixture {
+    setup_with_damage(settings, missing.then_some(1), true, witness).await
+}
+
+async fn setup_with_damage(
+    settings: Settings,
+    missing: Option<usize>,
+    imported_proof: bool,
+    witness: Option<Arc<AtomicBool>>,
+) -> Fixture {
     let path = std::env::temp_dir().join(format!("infinidysk-par2-worker-{}", Uuid::new_v4()));
     std::fs::create_dir(&path).expect("directory");
     let db = Db::connect(&format!("sqlite:{}", path.join("main.sqlite").display()))
@@ -80,13 +89,14 @@ async fn setup(settings: Settings, missing: bool, witness: Option<Arc<AtomicBool
                 })
                 .collect(),
             sizes_trusted: true,
-            missing: vec![1],
+            missing: vec![u32::try_from(missing.unwrap_or(1)).expect("damage index")],
             corrupt: vec![],
         };
         if index == 0 {
             target = Some(FileMeta::Nzb(NzbFile {
                 segments,
-                proof: Some(Par2Proof {
+                proof: imported_proof.then(|| Par2Proof {
+                    set_id: None,
                     file_length: desc.length,
                     file_md5: desc.hash,
                     md5_16k: desc.hash_16k,
@@ -107,7 +117,7 @@ async fn setup(settings: Settings, missing: bool, witness: Option<Arc<AtomicBool
             pieces
                 .into_iter()
                 .enumerate()
-                .filter(|(i, _)| !missing || index != 0 || *i != 1)
+                .filter(|(i, _)| index != 0 || Some(*i) != missing)
                 .map(|(_, part)| part),
         );
     }
@@ -191,7 +201,7 @@ async fn setup(settings: Settings, missing: bool, witness: Option<Arc<AtomicBool
         backbone: None,
     }]));
     let store = Store::open(&path.join("repair")).await.expect("store");
-    assert!(client.set_repairs(store.clone()));
+    assert!(client.set_fork_repairs(store.clone()));
     if let Some(fail) = witness {
         assert!(store.set_witness(Arc::new(move |_, _| {
             let fail = fail.clone();
@@ -205,9 +215,9 @@ async fn setup(settings: Settings, missing: bool, witness: Option<Arc<AtomicBool
         })));
     }
     let cache = Arc::new(Cache::new(true, 4 << 20));
-    client.set_sink(Box::new({
+    client.set_revision_sink(Box::new({
         let cache = cache.clone();
-        move |id, _, body, _, stamp| cache.insert_revision(id, stamp, body.data.clone())
+        move |id, _, body, _, stamp| cache.insert_revision(id, stamp, body)
     }));
     let vfs = Arc::new(
         Vfs::new(
@@ -277,6 +287,79 @@ impl Fixture {
         std::fs::remove_dir_all(path).expect("cleanup");
     }
 }
+
+#[tokio::test]
+async fn repairs_an_existing_file_without_an_imported_proof() {
+    let fixture = setup_with_damage(
+        Settings {
+            enabled: true,
+            ..Settings::default()
+        },
+        Some(6),
+        false,
+        None,
+    )
+    .await;
+    fixture
+        .health
+        .report(fixture.item.id, &[6], &[])
+        .await
+        .expect("playback fault");
+
+    let row = fixture
+        .db
+        .repair_attempts(1)
+        .await
+        .expect("attempt")
+        .remove(0);
+    let mut payload: serde_json::Value = serde_json::from_str(&row.payload).expect("payload");
+    payload["reason"] = serde_json::json!("source has no imported PAR2 proof");
+    let now = infinidysk_db::now_ms();
+    assert!(
+        fixture
+            .db
+            .update_repair_attempt(
+                &row,
+                "unsupported",
+                row.priority,
+                now + 60_000,
+                now,
+                &payload.to_string()
+            )
+            .await
+            .expect("old unsupported attempt")
+    );
+    let writing = fixture.db.write_permit().await;
+    assert!(
+        fixture
+            .worker
+            .offer(fixture.item.id, fixture.settings)
+            .await
+            .expect("requeue old attempt")
+    );
+    drop(writing);
+    assert!(
+        fixture
+            .worker
+            .tick(fixture.settings, CancellationToken::new())
+            .await
+            .expect("repair")
+    );
+    let jobs = fixture.worker.status().await.expect("outcome");
+    assert_eq!(jobs[0].state, "repaired");
+    assert!(jobs[0].patch_articles > 0);
+    assert!(fixture.health.step().await.expect("health readback"));
+    let (item, health) = fixture
+        .db
+        .health(fixture.item.id)
+        .await
+        .expect("health")
+        .expect("file");
+    assert_eq!(item.meta_blob, fixture.item.meta_blob);
+    assert_eq!(health.state, HealthState::Healthy);
+    fixture.cleanup();
+}
+
 #[tokio::test]
 async fn playback_damage_is_repaired_and_verified_before_replacement_and_seeks_use_shared_bytes() {
     let fixture = setup(
@@ -702,6 +785,10 @@ async fn reconstruction_limit_is_terminal_for_the_same_damage_and_policy_without
     assert_eq!(rows[0].attempts, 1);
     assert_eq!(fixture.store.epoch(), 0);
     let before = fixture.server.body_commands();
+    let recovery_requests = file("set.vol0+3.par2").len().div_ceil(113);
+    // Recovery metadata, all three parts of the short source and four parts
+    // of the damaged source, ending with the batch that bounds its missing part.
+    assert_eq!(before, recovery_requests + 3 + 4);
     assert!(
         !fixture
             .worker
@@ -719,6 +806,59 @@ async fn reconstruction_limit_is_terminal_for_the_same_damage_and_policy_without
     assert_eq!(fixture.server.body_commands(), before);
     fixture.cleanup();
 }
+#[tokio::test]
+async fn oversized_nzb_is_rejected_before_repair_reads() {
+    let fixture = setup(
+        Settings {
+            enabled: true,
+            ..Settings::default()
+        },
+        true,
+        None,
+    )
+    .await;
+    let mut xml =
+        String::from("<nzb><file poster=\"fixture\" date=\"0\" subject=\"fixture.bin\"><segments>");
+    // Each part is valid on its own. The release sums to 17.6 GB.
+    for index in 1..=2_200 {
+        write!(
+            xml,
+            "<segment bytes=\"8000000\" number=\"{index}\">part{index}@fixture</segment>"
+        )
+        .expect("XML");
+    }
+    xml.push_str("</segments></file></nzb>");
+    fixture
+        .db
+        .update_blob(
+            fixture.item.nzb_blob.expect("NZB"),
+            &blob::encode_nzb(xml.as_bytes()).expect("encoded NZB"),
+        )
+        .await
+        .expect("replace NZB");
+    fixture
+        .health
+        .report(fixture.item.id, &[1], &[])
+        .await
+        .expect("fault");
+    assert!(
+        fixture
+            .worker
+            .tick(fixture.settings, CancellationToken::new())
+            .await
+            .expect("attempt settled")
+    );
+    let rows = fixture.worker.status().await.expect("status");
+    assert_eq!(rows[0].state, "limit");
+    assert_eq!(
+        rows[0].reason.as_deref(),
+        Some("original NZB exceeds the PAR2 release size allowance")
+    );
+    assert_eq!(fixture.server.body_commands(), 0);
+    assert_eq!(fixture.store.epoch(), 0);
+    fixture.cleanup();
+}
+
 #[tokio::test]
 async fn foreground_import_demand_prevents_new_repair_io_and_preserves_urgent_intent() {
     let fixture = setup(
@@ -760,6 +900,71 @@ async fn foreground_import_demand_prevents_new_repair_io_and_preserves_urgent_in
     assert_eq!(
         fixture.worker.status().await.expect("status")[0].state,
         "repaired"
+    );
+    fixture.cleanup();
+}
+
+#[tokio::test]
+async fn starting_a_run_refreshes_the_stored_faults_after_damage_changes() {
+    let fixture = setup(
+        Settings {
+            enabled: true,
+            ..Settings::default()
+        },
+        true,
+        None,
+    )
+    .await;
+    fixture
+        .health
+        .report(fixture.item.id, &[1], &[])
+        .await
+        .expect("fault");
+    let before: serde_json::Value = serde_json::from_str(
+        &fixture
+            .db
+            .repair_attempts(1)
+            .await
+            .expect("attempt")
+            .remove(0)
+            .payload,
+    )
+    .expect("payload");
+    let mut meta = fixture.meta.clone();
+    let FileMeta::Nzb(file) = &mut meta else {
+        panic!("NZB fixture");
+    };
+    file.segments.missing = vec![2];
+    fixture
+        .db
+        .update_blob(
+            fixture.item.meta_blob.expect("metadata"),
+            &blob::encode_meta(&meta).expect("encode"),
+        )
+        .await
+        .expect("metadata updated");
+    fixture.client.replace([]);
+    assert!(
+        fixture
+            .worker
+            .tick(fixture.settings, CancellationToken::new())
+            .await
+            .expect("deferred run")
+    );
+    let after: serde_json::Value = serde_json::from_str(
+        &fixture
+            .db
+            .repair_attempts(1)
+            .await
+            .expect("attempt")
+            .remove(0)
+            .payload,
+    )
+    .expect("payload");
+    assert_ne!(before["faults"], after["faults"]);
+    assert_eq!(
+        fixture.worker.status().await.expect("status")[0].state,
+        "deferred"
     );
     fixture.cleanup();
 }

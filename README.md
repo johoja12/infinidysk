@@ -24,7 +24,7 @@
 
 infinidysk is a Usenet-backed virtual filesystem. Sonarr, Radarr and other Arr apps add it as a SABnzbd download client. It never downloads the release: your media server reads the files over a native FUSE mount or WebDAV, and infinidysk streams them from your Usenet providers on demand.
 
-This is infinidysk **2.0**, rewritten in Rust and now in **beta**. On 1.x? See [Looking for 1.x?](#looking-for-1x)
+This is infinidysk **2.x**, rewritten in Rust. On 1.x? See [Looking for 1.x?](#looking-for-1x)
 
 > [!WARNING]
 > **Moving from 1.x to 2.x is a breaking change.** Changing the image name alone is not an upgrade. Follow [Upgrade from 1.x](https://www.infinidysk.com/v2/upgrade/), and check [what is not in 2.x yet](https://www.infinidysk.com/v2/whats-new/#feature-comparison).
@@ -50,7 +50,7 @@ A new install. Coming from 1.x? Follow [Upgrade from 1.x](https://www.infinidysk
 ```yaml
 services:
   infinidysk:
-    image: ghcr.io/infinidysk/infinidysk-next:edge
+    image: ghcr.io/infinidysk/infinidysk-next:latest
     container_name: infinidysk
     restart: unless-stopped
     environment:
@@ -73,43 +73,57 @@ services:
 
 Open `http://<host>:3000`, create the admin account, then add your providers. Do this before exposing the port to an untrusted network: until an admin exists, anyone who reaches the page can create one.
 
+For headless installs, every setting can be configured with environment variables or secret files; see [Unattended deployment](https://www.infinidysk.com/v2/install/unattended/) and [Environment variables](https://www.infinidysk.com/v2/reference/environment/). Scripts can also use the [admin API](https://www.infinidysk.com/v2/reference/api/) (`/api/v1/openapi.json`, or set `INFINIDYSK_API_DOCS=true` for an API browser at `/api/v1/docs`).
+
 | | |
 |---|---|
 | **Port** | `3000`, shared by the UI, the SABnzbd API and WebDAV |
 | **Mount** | The library is mounted at `/mnt/infinidysk` |
 | **Image** | `ghcr.io/infinidysk/infinidysk-next`, for Linux x64 and arm64 |
-| **Tags** | `edge` is the newest 2.x release. Every release also has its own `v2.x.y` tag. There is no `latest` tag until 2.0 ships. |
+| **Tags** | `latest` and `v2` follow the newest stable 2.x release, `v2.x.y` pins one release, `edge` carries pre-release test builds, and `nightly` builds daily from `main`. See [Image tags](https://www.infinidysk.com/v2/#image). |
 
 Next steps in the docs:
 
-1. [Run with Docker](https://www.infinidysk.com/v2/install/docker/)
+1. [Run with Docker](https://www.infinidysk.com/v2/install/docker/) or [on Kubernetes with Helm](charts/infinidysk/README.md)
 2. [Providers](https://www.infinidysk.com/v2/install/providers/)
 3. [Connect your Arr apps](https://www.infinidysk.com/v2/install/connect-arr/)
 4. [Settings](https://www.infinidysk.com/v2/reference/settings/)
 
 ## Status
 
-2.0 is in beta. It is a from-scratch rewrite, so it does not have every 1.x feature yet.
+2.x is a from-scratch rewrite, so it does not have every 1.x feature yet.
 
 **In 2.x now**
 
-- Streaming over the FUSE mount and WebDAV
-- SABnzbd API for Arr apps, with symlink import
-- NZBs with plain files, multipart files and stored RAR4, RAR5 and 7z members
-- PAR2 verify and repair, health checks and scheduled repair
-- SQLite and PostgreSQL
-- Accounts and sign-in
-- A one-time import of your 1.x config, library and history
+- Streaming over the built-in FUSE mount and WebDAV, with one memory and disk segment cache shared by both
+- SABnzbd API for Sonarr, Radarr, Lidarr, Whisparr, Sportarr and Chaptarr
+- Symlink or STRM import: symlinks for Plex and other apps on the mount host, STRM files for Emby, Jellyfin and Kodi without the mount
+- NZBs with plain files, multipart files and stored RAR4, RAR5 and 7z members, including encrypted members when the NZB name or metadata carries the password
+- Providers picked from a built-in catalog with backbones, priority levels, a download speed limit and per-provider quotas, optionally all through one SOCKS5 proxy
+- Health checks with media analysis, replacement through the Arr, and [PAR2 repair](https://www.infinidysk.com/v2/how-it-works/health/#par2-repair) as an experiment
+- Optional [private S3-compatible storage for PAR2 repairs](https://www.infinidysk.com/v2/operate/repair-bucket/) as a separate experiment
+- Arr queue management, webhooks and a daily library reconciliation
+- [Notifications](https://www.infinidysk.com/v2/operate/notifications/) for imports, file health and provider outages
+- SQLite and PostgreSQL, with a move from SQLite to PostgreSQL in the UI
+- Accounts, single sign-on (OIDC) and optional sign-in bypass for local networks
+- Backup and restore for SQLite, [scheduled maintenance jobs](https://www.infinidysk.com/v2/operate/maintenance/) (including unread download cleanup) and Prometheus metrics
+- Read traces and support packs for playback problems
+- Updates from the System page for installs that run the release archive: a signed download, and the previous version comes back when the new one does not start
+- One-time imports from [1.x](https://www.infinidysk.com/v2/upgrade/), [altmount](https://www.infinidysk.com/v2/upgrade/altmount/) (SQLite or PostgreSQL) and [Decypharr](https://www.infinidysk.com/v2/upgrade/decypharr/) Usenet libraries (symlinks or signed STRM files)
 
 **Not in 2.x yet**
 
-Some 1.x features are still missing. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) lists them.
+Addon routes, search, indexers, Prowlarr, Watchtower, Preflight and Warden are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
 
 Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason.
 
 ## Reporting problems
 
 See [Reporting a bug](https://www.infinidysk.com/v2/help/reporting/): the image tag, a support pack from the System page, and for playback problems a read trace. Never post provider passwords or API keys. Release names are not needed; describe the file instead (for example "stored RAR5 episode").
+
+## Contributing
+
+infinidysk does not accept direct pull requests. We gladly welcome bug reports and feature requests — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Development
 
@@ -123,7 +137,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-The workspace is a set of crates under [`crates/`](crates/). The product binary is [`crates/infinidysk`](crates/infinidysk); it embeds the web UI from `ui/dist`. The other crates are libraries (NNTP, yEnc, streaming, archives, PAR2, queue, health, VFS, FUSE, WebDAV, database), and dependencies point downward only.
+The workspace is a set of crates under [`crates/`](crates/). The product binary is [`crates/infinidysk`](crates/infinidysk); it embeds the web UI from `ui/dist`. The other crates are libraries (NNTP, streaming, archives, PAR2, queue, health, Arr client, VFS, FUSE, WebDAV, database, importer), and dependencies point downward only.
 
 To work on the UI, run the backend and the Vite dev server side by side. Vite proxies API calls to `http://127.0.0.1:3000`; set `BACKEND_URL` to point it elsewhere.
 
@@ -131,6 +145,23 @@ To work on the UI, run the backend and the Vite dev server side by side. Vite pr
 INFINIDYSK_CONFIG_DIR="$PWD/scrap/config" cargo run -p infinidysk
 cd ui && npm ci && npm run dev
 ```
+
+To see what the server's Tokio tasks are doing, build the diagnostics build and attach the [`tokio-console`](https://github.com/tokio-rs/console) CLI (`cargo install --locked tokio-console`). The server serves task data on `127.0.0.1:6669`; set `TOKIO_CONSOLE_BIND` to change it. That port has no authentication. The diagnostics build is slower, so never use it for benchmarks. Release, nightly and edge builds never include it. For a Linux host, the `Diagnostics image` workflow builds an image with it from any branch (`ghcr.io/infinidysk/infinidysk-diagnostics`), and `docker build --build-arg TOKIO_CONSOLE=1 .` does the same locally. In a container, set `TOKIO_CONSOLE_BIND=0.0.0.0:6669` and publish the port to the host's loopback only (`-p 127.0.0.1:6669:6669`). With host networking Docker ignores `-p`, so keep the default bind address there. Other containers on the same Docker network can reach the port too, so share that network with trusted containers only.
+
+```sh
+RUSTFLAGS="--cfg tokio_unstable" INFINIDYSK_CONFIG_DIR="$PWD/scrap/config" \
+    cargo run -p infinidysk --features tokio-console --target-dir target/console
+```
+
+The server stays in the foreground. Start the console in a second terminal:
+
+```sh
+tokio-console
+```
+
+Resume a paused console before you quit it. While it is paused, the server keeps every task that ends in memory, and it stays paused after the console quits.
+
+The console shows a name for each task started with `infinidysk_nntp::spawn_named`: the background loops (`health`, `queue`, `maintenance` and others), the provider connections (`nntp-connection`) and the segment fetches. A `playback-fetch` is the segment a read waits for, a `prefetch` is read-ahead, and an `analysis-fetch` belongs to a read that checks data instead of playing it. A fetch keeps the name it started with, also when a read later waits for a segment that began as read-ahead. A `hedge-fetch` or `read-ahead-hedge` is a second fetch of a slow segment, and `prewarm` opens provider connections ahead of a read. Start a new background task with `spawn_named`, so it has a name too.
 
 ## Looking for 1.x?
 

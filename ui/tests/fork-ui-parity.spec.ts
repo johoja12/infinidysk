@@ -1,6 +1,27 @@
 import { test, expect } from "@playwright/test";
 const fixture = (screen: string) =>
   `/tests/fork-ui-parity.html?screen=${screen}`;
+
+test("imported repair evidence is grouped by status and collapsed", async ({ page }) => {
+  await page.goto(`${fixture("legacy-repairs")}&entry=/health`);
+  await expect(page.getByText("Showing the latest 128 records")).toBeVisible();
+  const groups = page.locator("section summary");
+  await expect(groups).toHaveCount(2);
+  await expect(groups.nth(0)).toContainText("Awaiting replacement proof");
+  await expect(groups.nth(0).getByText("1 record", { exact: true })).toBeVisible();
+  await expect(groups.nth(1)).toContainText("Replacement observed · No source linked");
+  await expect(groups.nth(1).getByText("127 records", { exact: true })).toBeVisible();
+  const table = page.getByRole("table");
+  await expect(table).toHaveCount(0);
+  await groups.nth(1).focus();
+  await page.keyboard.press("Enter");
+  await expect(table.getByRole("row")).toHaveCount(128);
+  await expect(table.getByText("aaaaaaaaaaaaaaa0")).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(table).toHaveCount(0);
+});
+
 test("fork feature navigation is visible", async ({ page }) => {
   await page.goto(fixture("nav"));
   for (const label of ["Native Cache", "Library", "Smart Prefetch"])
@@ -117,7 +138,7 @@ test("named source settings preview, retain selections and preserve concurrent c
       page.evaluate(
         () =>
           window.__mock.calls.filter(
-            (c) => c.path === "/api/v1/settings" && c.method === "PUT",
+            (c) => c.path === "/api/v1/settings" && c.method === "PATCH",
           ).length,
       ),
     )
@@ -125,20 +146,22 @@ test("named source settings preview, retain selections and preserve concurrent c
   const saved = await page.evaluate(
     () =>
       window.__mock.calls.find(
-        (c) => c.path === "/api/v1/settings" && c.method === "PUT",
+        (c) => c.path === "/api/v1/settings" && c.method === "PATCH",
       ).data,
   );
-  expect(saved.providers[0].name).toBe("External fixture provider");
-  expect(saved.prefetch.connections_per_job).toBe(3);
-  expect(saved.prefetch.plex.policy.movies).toBe(false);
+  expect(saved.revision).toBe("external");
+  expect(saved.changes.providers).toBeUndefined();
+  expect(saved.changes.prefetch.connections_per_job).toBe(3);
+  expect(await page.evaluate(() => window.__mock.settings.providers[0].name)).toBe("External fixture provider");
+  expect(saved.changes.prefetch.plex.policy.movies).toBe(false);
   expect(
-    saved.prefetch.plex.sources.find((s) => s.path === "/hubs/fixture").title,
+    saved.changes.prefetch.plex.sources.find((s) => s.path === "/hubs/fixture").title,
   ).toBe("Fixture hub");
   expect(
-    saved.prefetch.plex.sources.find((s) => s.path === "/hubs/fixture").limit,
+    saved.changes.prefetch.plex.sources.find((s) => s.path === "/hubs/fixture").limit,
   ).toBe(25);
   expect(
-    saved.prefetch.plex.sources.some(
+    saved.changes.prefetch.plex.sources.some(
       (s) => s.path === "/hubs/fixture-unavailable",
     ),
   ).toBe(true);
@@ -236,12 +259,12 @@ test("warming filters, grouped history and current coverage match v1 workflows",
     const header = await page
       .getByText("Progress", { exact: true })
       .boundingBox();
-    const row = await page
-      .getByRole("progressbar", {
-        name: "Attempt progress Fixture warming file",
-        exact: true,
-      })
-      .boundingBox();
+    const meter = page.getByRole("progressbar", {
+      name: "Current cache coverage Fixture warming file",
+      exact: true,
+    });
+    await expect(meter).toBeVisible();
+    const row = await meter.boundingBox();
     expect(header && row && Math.abs(header.x - row.x)).toBeLessThan(2);
     const statusHeader = await page
       .getByText("Status", { exact: true })
@@ -425,6 +448,140 @@ test("current warming hides files below the configured minimum", async ({
       () => document.documentElement.scrollWidth <= innerWidth,
     ),
   ).toBe(true);
+});
+
+test("current warming groups gaps and explains foreground waits", async ({ page }) => {
+  await page.goto(fixture("activity"));
+  await expect(page.getByRole("article").first()).toBeVisible();
+  await page.evaluate(async () => {
+    const mock = window.__mock;
+    const { jobs } = mock.queryClient.getQueryData(["prefetch"]);
+    const gap = { ...jobs[0], family: "backfill", verified_bytes: 0,
+      ranges: [{ start: 0, end: 1000000 }] };
+    mock.queueOverride = [
+      gap,
+      { ...gap, id: "40000000-0000-4000-8000-000000000293",
+        ranges: [{ start: 2000000, end: 3000000 }] },
+      { ...gap, id: "40000000-0000-4000-8000-000000000294",
+        revision: "different-fixture-revision" },
+    ];
+    mock.waitingForPlayback = true;
+    await mock.queryClient.invalidateQueries({ queryKey: ["prefetch"] });
+  });
+  await expect(page.getByRole("article")).toHaveCount(2);
+  const group = page.getByRole("article").filter({ has: page.getByText("2 gap jobs", { exact: true }) });
+  await expect(group.getByText("Waiting for playback", { exact: true })).toBeVisible();
+  await expect(group.getByRole("button", { name: "Pause" })).toHaveCount(0);
+  await group.getByText("Details · 2 gap jobs", { exact: true }).click();
+  await expect(group.getByRole("button", { name: "Pause" })).toHaveCount(2);
+  await expect(group.getByText(/2.0 MB–3.0 MB/)).toBeVisible();
+  await page.evaluate(async () => {
+    window.__mock.waitingForPlayback = false;
+    await window.__mock.queryClient.invalidateQueries({ queryKey: ["prefetch"] });
+  });
+  await expect(group.getByText("Queued", { exact: true })).toBeVisible();
+});
+
+test("activity shows current cache coverage even while the attempt waits", async ({ page }) => {
+  await page.goto(fixture("activity"));
+  const row = page.getByRole("article", { name: "Warming file Fixture warming file", exact: true });
+  const meter = row.getByRole("progressbar", { name: "Current cache coverage Fixture warming file" });
+  await expect(meter).toHaveAttribute("aria-valuenow", "50");
+  await page.evaluate(() => {
+    window.__mock.fullWarmingCoverage = true;
+    window.__mock.waitingForPlayback = true;
+  });
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(meter).toHaveAttribute("aria-valuenow", "100");
+  await expect(row.getByText("Waiting for playback", { exact: true })).toBeVisible();
+  await row.getByText("Details", { exact: true }).click();
+  await expect(row.getByText("Attempt progress · 4.0 MB / 8.0 MB verified")).toBeVisible();
+});
+
+test("a full-file warm and its playback gap share a current row", async ({ page }) => {
+  await page.goto(fixture("activity"));
+  await expect(page.getByRole("article").first()).toBeVisible();
+  await page.evaluate(async () => {
+    const mock = window.__mock;
+    const { jobs } = mock.queryClient.getQueryData(["prefetch"]);
+    const full = { ...jobs[0], ranges: [{ start: 0, end: jobs[0].size }] };
+    const gap = { ...full, family: "backfill", id: "40000000-0000-4000-8000-000000000306",
+      ranges: [{ start: 2000000, end: 3000000 }] };
+    mock.queueOverride = [
+      full, gap,
+      { ...gap, id: "40000000-0000-4000-8000-000000000307",
+        revision: "different-fixture-revision" },
+    ];
+    await mock.queryClient.invalidateQueries({ queryKey: ["prefetch"] });
+  });
+  await expect(page.getByRole("article")).toHaveCount(2);
+  const group = page.getByRole("article").filter({ hasText: "Details · 2 jobs" });
+  await expect(group).toHaveCount(1);
+  await group.getByText("Details · 2 jobs", { exact: true }).click();
+  await expect(group.getByRole("button", { name: "Pause" })).toHaveCount(2);
+  await expect(group.getByText(/Playback gap fill · .*2.0 MB–3.0 MB/)).toBeVisible();
+});
+
+test("warming history retains the original warning and reports verified recovery", async ({
+  page,
+}) => {
+  await page.goto(fixture("activity"));
+  await expect(page.getByRole("article").first()).toBeVisible();
+  await page.evaluate(async () => {
+    const mock = window.__mock;
+    const data = mock.queryClient.getQueryData(["prefetch"]);
+    const job = { ...data.history[0].job, family: "read", state: "failed", verified_bytes: 4000000,
+      reason: "Source read was inconclusive; urgent health check requested" };
+    const replacement = "00000000-0000-4000-8000-000000000289";
+    mock.historyOverride = [job];
+    mock.warmingNames = { [replacement]: "Fixture replacement.mkv" };
+    mock.warmingChecks = {
+      [job.item]: {
+        file_name: "Fixture removed file.mkv",
+        checked_at: job.updated_at + 1000,
+        result: "missing",
+        repair: "replaced",
+        verified_repair: false,
+      },
+    };
+    mock.warmingFollowup = {
+      ...data.followup,
+      entries: [{
+        item: job.item,
+        status: "replacement",
+        replacement_item: replacement,
+        warmed_at: null,
+        regrab: { stage: "replaced", updated_at: job.updated_at + 1000 },
+      }],
+    };
+    await mock.queryClient.invalidateQueries({ queryKey: ["prefetch"] });
+  });
+  await page.getByRole("tab", { name: /Warming history/ }).click();
+  await page.getByRole("searchbox", { name: "Search warming" }).fill("Fixture removed");
+  const row = page.getByRole("article", { name: "Warming file Fixture removed file.mkv" });
+  await expect(row.getByText("Warming failed", { exact: true })).toBeVisible();
+  await expect(row.getByText("Replacement imported", { exact: true })).toBeVisible();
+  await expect(row.getByText(/Source read was inconclusive/)).toBeVisible();
+  await expect(row.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "50");
+  await row.getByText("Details", { exact: true }).click();
+  await expect(row.getByRole("link", { name: "Fixture replacement.mkv" })).toBeVisible();
+  await expect(row.getByText(/Replacement fully warmed/)).toHaveCount(0);
+
+  await page.evaluate(async () => {
+    const mock = window.__mock;
+    mock.warmingFollowup.entries[0].warmed_at = Date.now();
+    await mock.queryClient.invalidateQueries({ queryKey: ["prefetch"] });
+  });
+  await expect(row.getByText(/Replacement fully warmed/)).toBeVisible();
+  await page.evaluate(async () => {
+    const mock = window.__mock;
+    mock.warmingFollowup.stale = true;
+    mock.warmingChecks[mock.historyOverride[0].item].repair = "none";
+    await mock.queryClient.invalidateQueries({ queryKey: ["prefetch"] });
+  });
+  await expect(row.getByText("Recovery status awaiting refresh", { exact: true })).toBeVisible();
+  await expect(row.getByRole("link", { name: "Fixture replacement.mkv" })).toHaveCount(0);
+  await expect(row.getByText(/Replacement fully warmed/)).toHaveCount(0);
 });
 
 test("predictions offer search, profile, source and current cache filters", async ({
@@ -1166,7 +1323,7 @@ test("file names open shared details without leaving Smart Prefetch", async ({ p
   await expect(dialog.getByText("/fixture/mount/source.mkv", { exact: true })).toBeVisible();
   expect(await page.evaluate(() => window.__mock.calls.filter((c) => c.method !== "GET"))).toEqual([]);
   await dialog.getByRole("button", { name: "Warm file", exact: true }).click();
-  await expect(dialog.getByRole("status")).toHaveText("File queued for warming.");
+  await expect(dialog.getByRole("status").filter({ hasText: "File queued for warming." })).toHaveCount(1);
   expect(await page.evaluate(() => window.__mock.calls.filter((c) => c.method === "POST" && c.path === "/api/v1/prefetch").length)).toBe(1);
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
   await page.keyboard.press("Escape");
@@ -1223,4 +1380,32 @@ test("file details wrap long source and mount paths without overflow", async ({ 
     expect(await element.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
   }
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+});
+
+
+test("Library remains usable while slow coverage polls at a bounded interval", async ({ page }) => {
+  await page.clock.install();
+  await page.goto(fixture("library-coverage"));
+  await expect(page.getByRole("button", {name:/^Open /}).first()).toBeVisible();
+  await expect(page.getByRole("button", {name:"Refresh library", exact:true})).toBeEnabled();
+  const calls = () => page.evaluate(() => window.__mock.calls.filter(c => c.path.includes("/browse")).length);
+  const initial = await calls();
+  await page.clock.runFor(3000);
+  expect(await calls()).toBe(initial);
+  await page.clock.runFor(2500);
+  expect(await calls()).toBe(initial + 1);
+});
+
+
+test("v2 write preference retains legacy settings and respects environment locks", async ({ page }) => {
+  await page.goto(fixture("cache-settings"));
+  const before = await page.evaluate(() => JSON.stringify(window.__mock.settings.native_cache.legacy));
+  const preference = page.getByRole("switch", { name: "Write new blocks to v2 storage" });
+  await expect(preference).not.toBeChecked();
+  await preference.click();
+  await expect(preference).toBeChecked();
+  expect(await page.evaluate(() => window.__mock.settings.native_cache.prefer_native_writes)).toBe(true);
+  expect(await page.evaluate(() => JSON.stringify(window.__mock.settings.native_cache.legacy))).toBe(before);
+  await page.goto(fixture("cache-settings-locked"));
+  await expect(page.getByRole("switch", { name: /Write new blocks to v2 storage/ })).toBeDisabled();
 });

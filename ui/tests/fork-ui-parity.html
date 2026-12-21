@@ -358,16 +358,25 @@
       });
       const respond = (data) => Response.json(data);
       if (path === "/api/v1/settings") {
-        if (method === "PUT") {
-          window.__mock.settings = data;
-          return respond({ settings: data, locked: [], restart_required: [] });
-        }
         const fresh = structuredClone(window.__mock.settings);
+        const revision = window.__mock.external ? "external" : "initial";
         if (window.__mock.external) {
           fresh.providers = [{ name: "External fixture provider" }];
           fresh.prefetch.connections_per_job = 3;
         }
-        return respond({ settings: fresh, locked: [], restart_required: [] });
+        if (method === "PATCH") {
+          if (data.revision !== revision) {
+            return Response.json({ error: "Settings changed" }, { status: 409 });
+          }
+          window.__mock.settings = { ...fresh, ...data.changes };
+          window.__mock.external = false;
+          return respond({ settings: window.__mock.settings, revision: "initial", locked: [] });
+        }
+        if (method === "PUT") {
+          window.__mock.settings = data;
+          return respond({ settings: data, revision, locked: [], restart_required: [] });
+        }
+        return respond({ settings: fresh, revision, locked: [], restart_required: [] });
       }
       if (path === "/api/v1/plex/servers/fixture-server/libraries")
         return respond([{ id: "7", title: "Fixture Movies", kind: "movie" }]);
@@ -536,7 +545,7 @@
           warning: null,
           coverage_checked: libraryFiles.length,
           coverage_total: libraryFiles.length,
-          coverage_ready: true,
+          coverage_ready: !window.__mock.plexCoveragePending,
           coverage_at: Date.now(),
           totals: {
             files: libraryFiles.length,
@@ -701,6 +710,11 @@
         );
       }
       if (/\/api\/v1\/files\/[^/]+\/reads$/.test(path)) return respond([]);
+      if (/\/api\/v1\/files\/[^/]+\/pin$/.test(path)) {
+        return respond({ item_id: path.split("/").at(-2), path: "/content/fixture/source.mkv",
+          state: "unpinned", segments_ready: 0, segments_total: 0, sources: [] });
+      }
+      if (/\/api\/v1\/files\/[^/]+\/par2$/.test(path)) return respond({ enabled: false, jobs: [] });
       if (/\/api\/v1\/files\/[^/]+\/removal$/.test(path)) return respond({});
       if (path.startsWith("/api/v1/files/")) {
         if (window.__mock.fileDetailsError) return Response.json({ error: "File no longer exists" }, { status: 404 });
@@ -709,8 +723,18 @@
           window.__mock.coverageMax || 0,
           window.__mock.coverageActive,
         );
-        await new Promise((resolve) => setTimeout(resolve, 30));
-        window.__mock.coverageActive--;
+        try {
+          await new Promise((resolve, reject) => {
+            request.signal.throwIfAborted();
+            const timer = setTimeout(resolve, 30);
+            request.signal.addEventListener("abort", () => {
+              clearTimeout(timer);
+              reject(request.signal.reason);
+            }, { once: true });
+          });
+        } finally {
+          window.__mock.coverageActive--;
+        }
         return respond({
           cache_available: true,
           entry: { size: 8000000, name: "Fixture source.mkv", path: window.__mock.longFilePaths ? "/content/fixture/" + "generated-source-path-".repeat(20) + "/source.mkv" : "/content/fixture/source.mkv", kind: "file", encrypted: false, item_id: id },
@@ -720,7 +744,7 @@
             ? "changed-fixture-revision"
             : "fixture-revision",
           cached_ranges: [
-            { start: 0, end: path.endsWith(other) ? 8000000 : 4000000 },
+            { start: 0, end: path.endsWith(other) || (path.endsWith(id) && window.__mock.fullWarmingCoverage) ? 8000000 : 4000000 },
           ],
           cache_warning: null,
         });
@@ -732,6 +756,7 @@
               paused: false,
               recovery_mode: false,
               pending_backfills: 0,
+              waiting_for_playback: Boolean(window.__mock.waitingForPlayback),
               dropped_backfills: 0,
               rates: [],
               recent_wire_bytes_per_second: 0,
@@ -750,12 +775,13 @@
               ),
               history_available: true,
               state_available: true,
-              names: {
+              names: window.__mock.warmingNames || {
                 ...fixtureNames,
                 [id]: "Fixture warming file",
                 [other]: "Fixture fully cached file",
               },
-              followup: {
+              health_checks: window.__mock.warmingChecks || {},
+              followup: window.__mock.warmingFollowup || {
                 updated_at: 1,
                 refreshing: false,
                 stale: false,
@@ -792,6 +818,23 @@
       if (path === "/api/v1/prefetch/pause") return respond(null);
       if (path === "/api/v1/queue" || path === "/api/v1/health/summary")
         return respond([]);
+      if (path === "/api/v1/health/legacy-repairs") {
+        const record = {
+          item_id: null,
+          kind: "link-removal",
+          observed_at: 1700000000000,
+          resolved_at: 1700000000000,
+          retired_at: null,
+          source_present: false,
+        };
+        return respond([
+          ...Array.from({ length: 127 }, (_, i) => ({
+            ...record,
+            evidence_id: i.toString(16).padStart(16, "a"),
+          })),
+          { ...record, evidence_id: "b".repeat(16), resolved_at: null },
+        ]);
+      }
       if (path === "/api/v1/arr/status")
         return respond({ instances: [], categories: [] });
       throw Error(`Unexpected fixture request ${method} ${path}`);
@@ -802,16 +845,19 @@
       { LibraryPage, LegacyPlexLibraryRedirect },
       { Nav },
       { NativeCachePanel },
+      { LegacyRepairs },
     ] = await Promise.all([
       import("/src/pages/smart-prefetch.tsx"),
       import("/src/pages/cache-page.tsx"),
       import("/src/pages/plex-library.tsx"),
       import("/src/layout.tsx"),
       import("/src/pages/native-cache.tsx"),
+      import("/src/pages/legacy-repairs.tsx"),
     ]);
     const screen =
       new URL(location.href).searchParams.get("screen") ?? "settings";
     if (screen === "library-no-plex") window.__mock.settings.plex.servers = [];
+    if (screen === "library-coverage") window.__mock.plexCoveragePending = true;
     if (screen === "library-offline") window.__mock.plexBrowseError = true;
     if (screen === "library-unified")
       libraryFiles.push({
@@ -863,6 +909,7 @@
           element: React.createElement(LegacyPlexLibraryRedirect),
         },
         { path: "/library", element: React.createElement(LibraryPage) },
+        { path: "/health", element: React.createElement(LegacyRepairs) },
         { path: "*", element: React.createElement(FileDetailsProvider, null, React.createElement(component)) },
       ],
       {

@@ -1,17 +1,26 @@
 //! Original-NZB source discovery. Names are only probe hints; imported proofs and
-//! exact article IDs bind damaged sources. Healthy additional sources need full MD5.
+//! exact article IDs bind damaged sources. A damaged span without an imported
+//! proof also needs a unique decoded length and prefix hash match.
 use super::{
-    Budget, Error, MAX_ARTICLE, MAX_ARTICLES, MAX_PATCH, MAX_RECOVERY, MAX_RELEASE, Plan, Source,
+    Budget, Error, MAX_ARTICLE, MAX_ARTICLES, MAX_PATCH, MAX_RECOVERY, MAX_RELEASE, Plan, Scratch,
+    Source,
 };
+use futures_util::{StreamExt as _, stream};
 use infinidysk_core::{Par2Proof, Segment, Segments};
 use infinidysk_nntp::{Body, BodyExpectation, Client, Lane, Workload};
 use infinidysk_par2::{
     File,
-    repair::{MetadataReader, RecoverySet},
+    fork_repair::{MetadataReader, RecoverySet},
 };
 use md5::{Digest as _, Md5};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 use tokio_util::sync::CancellationToken;
+
+const MAX_POSTS: usize = 512;
 
 /// One original posted file. A hint can prioritize scanning but never bind a source.
 pub struct Posted {
@@ -28,6 +37,8 @@ pub struct Anchor {
 pub struct DiscoveryBudget {
     pub execution: Budget,
     pub requests: usize,
+    /// Time allowed for recovery metadata and source-prefix binding.
+    pub binding_timeout: Duration,
     /// Returned decoded bytes, not provider wire bytes. An unknown BODY reserves
     /// `MAX_ARTICLE` until its complete response proves the actual decoded length.
     pub read_bytes: u64,
@@ -37,6 +48,7 @@ impl Default for DiscoveryBudget {
         Self {
             execution: Budget::default(),
             requests: MAX_ARTICLES,
+            binding_timeout: Duration::from_secs(120),
             read_bytes: 4 * MAX_RELEASE + 2 * MAX_RECOVERY as u64 + MAX_PATCH as u64,
         }
     }
@@ -56,6 +68,7 @@ struct Captured {
 }
 struct Probe {
     spans: Vec<Option<Span>>,
+    missing: Vec<bool>,
     length: Option<u64>,
     whole: Md5,
     complete: bool,
@@ -65,6 +78,54 @@ struct Probe {
     scanned: usize,
 }
 impl Probe {
+    fn new(post: &Posted) -> Self {
+        Self {
+            spans: vec![None; post.ids.len()],
+            missing: vec![false; post.ids.len()],
+            length: None,
+            whole: Md5::new(),
+            complete: true,
+            prefix: Vec::new(),
+            reader: None,
+            hint: post.recovery_hint,
+            scanned: 0,
+        }
+    }
+
+    fn needs_prefix(&self) -> bool {
+        self.complete && self.prefix_hash().is_none()
+    }
+
+    fn prefix_hash(&self) -> Option<[u8; 16]> {
+        self.length
+            .filter(|n| self.prefix.len() as u64 == (*n).min(16 << 10))
+            .map(|_| Md5::digest(&self.prefix).into())
+    }
+
+    fn use_geometry(&mut self, geometry: &Segments) {
+        self.complete = false;
+        let mut offset = 0;
+        for (span, segment) in self.spans.iter_mut().zip(&geometry.items) {
+            *span = Some(Span {
+                offset,
+                length: segment.size,
+            });
+            offset += u64::from(segment.size);
+        }
+    }
+
+    fn capture(self, post: Posted, recovery: bool) -> Captured {
+        let first = self.prefix_hash();
+        Captured {
+            post,
+            spans: self.spans,
+            length: self.length,
+            whole: self.complete.then(|| self.whole.finalize().into()),
+            first,
+            recovery,
+        }
+    }
+
     fn push(&mut self, index: usize, body: &Body, cancel: &CancellationToken) -> Result<(), Error> {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
@@ -192,6 +253,7 @@ fn proof(set: &RecoverySet, file: &File) -> Result<Par2Proof, Error> {
         file_md5: file.hash,
         md5_16k: file.hash_16k,
         file_id: file.id,
+        set_id: Some(set.id()),
         slice_size: u32::try_from(set.slice_size()).map_err(|_| Error::Budget)?,
         slice_md5: file.slices.iter().map(|s| s.md5).collect(),
         slice_crc32: file.slices.iter().map(|s| s.crc32).collect(),
@@ -232,19 +294,32 @@ fn compatible(first: &RecoverySet, next: &RecoverySet) -> bool {
                 && a.slices == b.slices
         })
 }
-fn preflight(posts: &[Posted], anchors: &[Anchor], budget: DiscoveryBudget) -> Result<(), Error> {
+fn preflight(
+    posts: &[Posted],
+    anchors: &[Anchor],
+    source_spans: &[Vec<String>],
+    trusted: &[Segments],
+    budget: DiscoveryBudget,
+    buffered: bool,
+) -> Result<usize, Error> {
     if posts.is_empty()
-        || posts.len() > 512
-        || anchors.is_empty()
-        || anchors.len() > 64
+        || posts.len() > MAX_POSTS
+        || !(1..=64).contains(&(anchors.len() + source_spans.len()))
+        || trusted.len() > 64
         || budget.requests == 0
         || budget.requests > MAX_ARTICLES
+        || budget.binding_timeout.is_zero()
         || budget.read_bytes < MAX_ARTICLE as u64
     {
         return Err(Error::Budget);
     }
     let mut ids = BTreeSet::new();
     let mut heap = 3 * MAX_ARTICLE + (16 << 20);
+    // Allow up to one length bucket and one bound-source entry per post.
+    if buffered {
+        heap += posts.len() * 128;
+    }
+    let mut scratch_memory = 0usize;
     for post in posts {
         if post.ids.is_empty() {
             return Err(Error::Binding);
@@ -253,39 +328,74 @@ fn preflight(posts: &[Posted], anchors: &[Anchor], budget: DiscoveryBudget) -> R
             if id.is_empty() || id.len() > 4096 || !ids.insert(id.as_str()) {
                 return Err(Error::Binding);
             }
-            // Input, captured spans, final source/volume copies and lookup nodes.
+            // Input, captured spans, missing flags, final copies and lookup nodes.
             heap = heap
-                .checked_add(3 * (id.capacity() + std::mem::size_of::<String>()) + 128)
+                .checked_add(
+                    3 * (id.capacity() + std::mem::size_of::<String>())
+                        + 128
+                        + std::mem::size_of::<bool>(),
+                )
                 .ok_or(Error::Budget)?;
-            if ids.len() > MAX_ARTICLES || heap > budget.execution.reconstruction.memory {
+            if buffered {
+                scratch_memory = scratch_memory
+                    .checked_add(Scratch::index_cost(id))
+                    .ok_or(Error::Budget)?;
+            }
+            if ids.len() > MAX_ARTICLES
+                || heap.saturating_add(scratch_memory) > budget.execution.reconstruction.memory
+            {
                 return Err(Error::Budget);
             }
         }
     }
-    for anchor in anchors {
-        if anchor.ids.is_empty() || !posts.iter().any(|p| contains(&p.ids, &anchor.ids)) {
+    for span in anchors.iter().map(|anchor| &anchor.ids).chain(source_spans) {
+        if span.is_empty() || !posts.iter().any(|post| contains(&post.ids, span)) {
             return Err(Error::Binding);
         }
         heap = heap
             .checked_add(
-                anchor.proof.slice_md5.capacity() * 16
-                    + anchor.proof.slice_crc32.capacity() * 4
-                    + anchor
-                        .ids
+                span.iter()
+                    .map(|id| id.capacity() + std::mem::size_of::<String>())
+                    .sum::<usize>(),
+            )
+            .ok_or(Error::Budget)?;
+    }
+    for anchor in anchors {
+        heap = heap
+            .checked_add(
+                anchor.proof.slice_md5.capacity() * 16 + anchor.proof.slice_crc32.capacity() * 4,
+            )
+            .ok_or(Error::Budget)?;
+    }
+    for geometry in trusted {
+        if !geometry.sizes_trusted
+            || geometry.items.is_empty()
+            || geometry.items.len() > MAX_ARTICLES
+            || geometry.items.iter().any(|segment| {
+                segment.id.is_empty() || segment.size == 0 || segment.size as usize > MAX_ARTICLE
+            })
+        {
+            return Err(Error::Binding);
+        }
+        heap = heap
+            .checked_add(
+                geometry.items.capacity() * std::mem::size_of::<Segment>()
+                    + geometry
+                        .items
                         .iter()
-                        .map(|id| id.capacity() + std::mem::size_of::<String>())
+                        .map(|segment| segment.id.capacity())
                         .sum::<usize>(),
             )
             .ok_or(Error::Budget)?;
     }
-    if heap > budget.execution.reconstruction.memory {
+    if heap.saturating_add(scratch_memory) > budget.execution.reconstruction.memory {
         return Err(Error::Budget);
     }
-    Ok(())
+    Ok(scratch_memory)
 }
 /// Discover original-NZB ranges and bind a repair plan without mutating health,
-/// storage or Arr. Unknown ranges, unavailable providers and limits are not proof
-/// that a release is irreparable. A whole attempt is bounded at two minutes.
+/// storage or Arr. Prefix binding and full geometry validation have independent
+/// deadlines. Unavailable providers or limits do not prove irreparable damage.
 pub async fn discover(
     client: Arc<Client>,
     posts: Vec<Posted>,
@@ -293,159 +403,646 @@ pub async fn discover(
     budget: DiscoveryBudget,
     cancel: CancellationToken,
 ) -> Result<Plan, Error> {
+    discover_with_spans(client, posts, anchors, Vec::new(), budget, cancel).await
+}
+
+/// Bind damaged spans to the original posted files and verify their geometry.
+pub async fn discover_with_spans(
+    client: Arc<Client>,
+    posts: Vec<Posted>,
+    anchors: Vec<Anchor>,
+    source_spans: Vec<Vec<String>>,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+) -> Result<Plan, Error> {
+    discover_with_geometry(
+        client,
+        posts,
+        anchors,
+        source_spans,
+        Vec::new(),
+        budget,
+        cancel,
+    )
+    .await
+}
+
+/// Stored geometry is reusable only when the entire original post and verified
+/// prefix agree. Execution still checks all provider responses against it.
+pub async fn discover_with_geometry(
+    client: Arc<Client>,
+    posts: Vec<Posted>,
+    anchors: Vec<Anchor>,
+    source_spans: Vec<Vec<String>>,
+    trusted: Vec<Segments>,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+) -> Result<Plan, Error> {
+    discover_plan(
+        client,
+        DiscoveryInput {
+            posts,
+            anchors,
+            source_spans,
+            trusted,
+        },
+        budget,
+        cancel,
+        None,
+    )
+    .await
+}
+
+pub struct DiscoveryInput {
+    pub posts: Vec<Posted>,
+    pub anchors: Vec<Anchor>,
+    pub source_spans: Vec<Vec<String>>,
+    pub trusted: Vec<Segments>,
+}
+
+/// Keep checked BODYs across discovery and execution in one anonymous local
+/// file. Only the returned verified article proof can authorize publication.
+pub async fn discover_buffered(
+    client: Arc<Client>,
+    input: DiscoveryInput,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+    file: std::fs::File,
+    available_bytes: u64,
+) -> Result<Plan, Error> {
+    discover_plan(
+        client,
+        input,
+        budget,
+        cancel,
+        Some(Scratch::new(file, available_bytes)),
+    )
+    .await
+}
+
+async fn discover_plan(
+    client: Arc<Client>,
+    input: DiscoveryInput,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+    scratch: Option<Scratch>,
+) -> Result<Plan, Error> {
+    let DiscoveryInput {
+        mut posts,
+        anchors,
+        source_spans,
+        trusted,
+    } = input;
     let token = cancel.child_token();
     let _cancel = token.clone().drop_guard();
-    tokio::time::timeout(Duration::from_secs(120), async move {
-        let token_check = token.clone();
-        let (posts, anchors) = tokio::task::spawn_blocking(move || {
-            if token_check.is_cancelled() {
-                return Err(Error::Cancelled);
+    let mut reads = DiscoveryReads {
+        client,
+        lane: Lane::default(),
+        budget,
+        cancel: token.clone(),
+        scratch,
+    };
+    let (mut recovery, mut captures, pending, anchors, source_spans, trusted) =
+        tokio::time::timeout(budget.binding_timeout, async {
+            let token_check = token.clone();
+            let buffered = reads.scratch.is_some();
+            let (posts, anchors, source_spans, trusted, scratch_memory) =
+                tokio::task::spawn_blocking(move || {
+                    if token_check.is_cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    let scratch_memory =
+                        preflight(&posts, &anchors, &source_spans, &trusted, budget, buffered)?;
+                    posts.sort_by_key(|post| !post.recovery_hint);
+                    Ok::<_, Error>((posts, anchors, source_spans, trusted, scratch_memory))
+                })
+                .await
+                .map_err(|_| Error::Worker)??;
+            reads.budget.execution.reconstruction.memory -= scratch_memory;
+            let anchors: Arc<[Anchor]> = anchors.into();
+            let mut recovery = RecoveryDiscovery::default();
+            let mut captures = Vec::new();
+            let mut pending = Vec::new();
+            let (hinted, other): (Vec<_>, Vec<_>) =
+                posts.into_iter().partition(|post| post.recovery_hint);
+            let mut recovery_bytes = 0u64;
+            let mut hinted_probes = Vec::with_capacity(hinted.len());
+            for post in hinted {
+                let mut probe = Probe::new(&post);
+                probe = reads.scan(&post, 0..1, probe, None).await?;
+                recovery_bytes = recovery_bytes
+                    .checked_add(probe.length.unwrap_or(0))
+                    .filter(|n| *n <= MAX_RECOVERY as u64)
+                    .ok_or(Error::Budget)?;
+                hinted_probes.push((post, probe));
             }
-            preflight(&posts, &anchors, budget)?;
-            Ok::<_, Error>((posts, anchors))
+            for (post, mut probe) in hinted_probes {
+                let next = post.ids.len();
+                if next > 1 {
+                    probe = reads.scan(&post, 1..next, probe, None).await?;
+                }
+                if probe.reader.is_some() {
+                    captures.push(
+                        recovery
+                            .record(
+                                post,
+                                probe,
+                                anchors.clone(),
+                                !source_spans.is_empty(),
+                                &token,
+                            )
+                            .await?,
+                    );
+                } else {
+                    pending.push((post, probe, next));
+                }
+            }
+            for post in other {
+                let mut probe = Probe::new(&post);
+                let mut next = 0;
+                while next < post.ids.len() && probe.reader.is_none() && probe.needs_prefix() {
+                    probe = reads.scan(&post, next..next + 1, probe, None).await?;
+                    next += 1;
+                }
+                if probe.reader.is_some() {
+                    probe = reads.scan(&post, next..post.ids.len(), probe, None).await?;
+                    next = post.ids.len();
+                }
+                if probe.reader.is_some() {
+                    captures.push(
+                        recovery
+                            .record(
+                                post,
+                                probe,
+                                anchors.clone(),
+                                !source_spans.is_empty(),
+                                &token,
+                            )
+                            .await?,
+                    );
+                } else {
+                    pending.push((post, probe, next));
+                }
+            }
+            if let Some(set) = &recovery.set {
+                for span in &source_spans {
+                    let (_, probe, _) = pending
+                        .iter()
+                        .find(|(post, _, _)| contains(&post.ids, span))
+                        .ok_or(Error::Binding)?;
+                    match_prefix(set, probe.length, probe.prefix_hash())?;
+                }
+            }
+            Ok::<_, Error>((recovery, captures, pending, anchors, source_spans, trusted))
+        })
+        .await
+        .map_err(|_| Error::DiscoveryTimeout)??;
+
+    tokio::time::timeout(Duration::from_mins(28), async {
+        let mut source_bytes = 0u64;
+        let maximum = reads.budget.execution.reconstruction.missing;
+        let early = reads.scratch.is_some();
+        if early && let Some(set) = &recovery.set {
+            check_candidates(
+                set,
+                captures.len() + pending.len(),
+                captures
+                    .iter()
+                    .map(|capture| capture.length)
+                    .chain(pending.iter().map(|(_, probe, _)| probe.length)),
+            )?;
+        }
+        let mut counted = BTreeSet::new();
+        let mut missing = 0usize;
+        for (post, mut probe, next) in pending {
+            let exact = trusted.iter().find(|segments| {
+                segments
+                    .items
+                    .iter()
+                    .map(|segment| &segment.id)
+                    .eq(&post.ids)
+            });
+            let geometry = exact.filter(|geometry| {
+                next < post.ids.len()
+                    && recovery.set.as_ref().is_some_and(|set| {
+                        match_prefix(set, probe.length, probe.prefix_hash()).is_ok()
+                    })
+                    && contains_verified_geometry(&probe, geometry, &source_spans, &post.ids)
+            });
+            let mut damage = recovery.set.as_ref().filter(|_| early).and_then(|set| {
+                let file = required_source(set, &post, &probe, &anchors, &source_spans)?;
+                counted.insert(file.id).then(|| Damage {
+                    length: file.length,
+                    slice: set.slice_size() as u64,
+                    maximum,
+                    missing,
+                    trusted: geometry.is_some(),
+                    ..Damage::default()
+                })
+            });
+            // When staging bodies, fetch unprobed articles in geometry's bounded
+            // batch instead of leaving serial cache misses for slice inspection.
+            if reads.scratch.is_some() || geometry.is_none() {
+                probe = reads
+                    .scan(&post, next..post.ids.len(), probe, damage.as_mut())
+                    .await?;
+                if let Some(damage) = damage {
+                    missing = damage.missing;
+                }
+            }
+            if probe.reader.is_none()
+                && let Some(geometry) = geometry
+                && contains_verified_geometry(&probe, geometry, &source_spans, &post.ids)
+            {
+                probe.use_geometry(geometry);
+            }
+            if probe.reader.is_some() {
+                captures.push(
+                    recovery
+                        .record(
+                            post,
+                            probe,
+                            anchors.clone(),
+                            !source_spans.is_empty(),
+                            &token,
+                        )
+                        .await?,
+                );
+                continue;
+            }
+            source_bytes = source_bytes
+                .checked_add(probe.length.unwrap_or(0))
+                .filter(|n| *n <= MAX_RELEASE)
+                .ok_or(Error::Budget)?;
+            captures.push(probe.capture(post, false));
+        }
+        let set = recovery.set.ok_or(Error::Binding)?;
+        let budget = reads.budget;
+        let mut plan = tokio::task::spawn_blocking(move || {
+            bind(set, &captures, &anchors, &source_spans, budget, &token)
         })
         .await
         .map_err(|_| Error::Worker)??;
-        discover_inner(client, posts, anchors, budget, token).await
+        plan.scratch = reads.scratch;
+        Ok(plan)
     })
     .await
-    .map_err(|_| Error::DiscoveryTimeout)?
+    .map_err(|_| Error::GeometryTimeout)?
 }
-async fn discover_inner(
-    client: Arc<Client>,
-    mut posts: Vec<Posted>,
-    anchors: Vec<Anchor>,
-    mut budget: DiscoveryBudget,
-    cancel: CancellationToken,
-) -> Result<Plan, Error> {
-    posts.sort_by_key(|post| !post.recovery_hint);
-    let anchors: Arc<[Anchor]> = anchors.into();
-    let lane = Lane::default();
-    let mut captures = Vec::with_capacity(posts.len());
-    let mut chosen: Option<RecoverySet> = None;
-    let mut recovery = 0u64;
-    let mut total = 0u64;
-    for post in posts {
-        let mut probe = Probe {
-            spans: vec![None; post.ids.len()],
-            length: None,
-            whole: Md5::new(),
-            complete: true,
-            prefix: Vec::new(),
-            reader: None,
-            hint: post.recovery_hint,
-            scanned: 0,
-        };
-        for (i, id) in post.ids.iter().enumerate() {
-            if cancel.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            budget.requests = budget.requests.checked_sub(1).ok_or(Error::Budget)?;
-            // The maximum response remains reserved if the caller leaves or its
-            // outcome is uncertain. Only a complete response releases unused space.
-            budget.read_bytes = budget
-                .read_bytes
-                .checked_sub(MAX_ARTICLE as u64)
-                .ok_or(Error::Budget)?;
-            let result = tokio::select! { ()=cancel.cancelled()=>return Err(Error::Cancelled),
-            result=client.body_checked_in_lane(id,lane,Workload::Health,BodyExpectation::default())=>result };
-            match result {
-                Ok(body) => {
-                    budget.read_bytes += MAX_ARTICLE as u64 - body.data.len() as u64;
-                    let token = cancel.clone();
-                    probe = tokio::task::spawn_blocking(move || {
-                        probe.push(i, &body, &token)?;
-                        Ok::<_, Error>(probe)
-                    })
-                    .await
-                    .map_err(|_| Error::Worker)??;
-                }
-                Err(infinidysk_nntp::Error::NotFound) => {
-                    budget.read_bytes += MAX_ARTICLE as u64;
-                    probe.complete = false;
-                }
-                Err(
-                    infinidysk_nntp::Error::CrcMismatch { .. } | infinidysk_nntp::Error::Yenc(_),
-                ) => {
-                    // All configured copies were conclusively unusable. Keep the
-                    // full reservation for their discarded decoded data.
-                    probe.complete = false;
-                }
-                Err(error) => return Err(Error::Provider(error)),
-            }
-        }
-        let token = cancel.clone();
-        let anchors_check = anchors.clone();
-        let (capture, next_chosen) = tokio::task::spawn_blocking(move || {
-            if token.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let recovery = probe.reader.is_some();
-            let set = if let Some(reader) = probe.reader {
-                match reader.finish(|| token.is_cancelled()) {
-                    Ok(set) => Some(set),
-                    Err(infinidysk_par2::repair::Error::Invalid(_)) => None,
-                    Err(error) => return Err(Error::from(error)),
-                }
-            } else {
-                None
+
+#[derive(Default)]
+struct RecoveryDiscovery {
+    set: Option<RecoverySet>,
+    bytes: u64,
+}
+
+impl RecoveryDiscovery {
+    async fn record(
+        &mut self,
+        post: Posted,
+        mut probe: Probe,
+        anchors: Arc<[Anchor]>,
+        require_unique: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Captured, Error> {
+        self.bytes = self
+            .bytes
+            .checked_add(probe.length.unwrap_or(0))
+            .filter(|n| *n <= MAX_RECOVERY as u64)
+            .ok_or(Error::Budget)?;
+        let stop = cancel.clone();
+        let mut chosen = self.set.take();
+        let (capture, chosen) = tokio::task::spawn_blocking(move || {
+            let reader = probe.reader.take().ok_or(Error::Binding)?;
+            let set = match reader.finish(|| stop.is_cancelled()) {
+                Ok(set) => Some(set),
+                Err(infinidysk_par2::fork_repair::Error::Invalid(_)) => None,
+                Err(error) => return Err(Error::from(error)),
             };
             if let Some(set) = set
-                && accepts(&set, &anchors_check)
+                && accepts(&set, &anchors)
             {
                 if let Some(old) = &chosen {
-                    if old.id() == set.id() && !compatible(old, &set) {
+                    if (old.id() == set.id() && !compatible(old, &set))
+                        || (require_unique && old.id() != set.id())
+                    {
                         return Err(Error::Binding);
                     }
                 } else {
                     chosen = Some(set);
                 }
             }
-            if token.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let first = probe
-                .length
-                .filter(|n| probe.prefix.len() as u64 == (*n).min(16 << 10))
-                .map(|_| Md5::digest(&probe.prefix).into());
-            let whole = probe.complete.then(|| probe.whole.finalize().into());
-            Ok((
-                Captured {
-                    post,
-                    spans: probe.spans,
-                    length: probe.length,
-                    whole,
-                    first,
-                    recovery,
-                },
-                chosen,
-            ))
+            Ok::<_, Error>((probe.capture(post, true), chosen))
         })
         .await
         .map_err(|_| Error::Worker)??;
-        total = total
-            .checked_add(capture.length.unwrap_or(0))
-            .filter(|n| *n <= MAX_RELEASE + MAX_RECOVERY as u64)
-            .ok_or(Error::Budget)?;
-        if capture.recovery {
-            recovery = recovery
-                .checked_add(capture.length.unwrap_or(0))
-                .filter(|n| *n <= MAX_RECOVERY as u64)
-                .ok_or(Error::Budget)?;
-        }
-        chosen = next_chosen;
-        captures.push(capture);
+        self.set = chosen;
+        Ok(capture)
     }
-    let set = chosen.ok_or(Error::Binding)?;
-    let token = cancel.clone();
-    tokio::task::spawn_blocking(move || bind(set, &captures, &anchors, budget, &token))
-        .await
-        .map_err(|_| Error::Worker)?
 }
+
+struct DiscoveryReads {
+    client: Arc<Client>,
+    lane: Lane,
+    budget: DiscoveryBudget,
+    cancel: CancellationToken,
+    scratch: Option<Scratch>,
+}
+
+impl DiscoveryReads {
+    async fn scan(
+        &mut self,
+        post: &Posted,
+        indices: std::ops::Range<usize>,
+        mut probe: Probe,
+        mut damage: Option<&mut Damage>,
+    ) -> Result<Probe, Error> {
+        let mut next = indices.start;
+        if let Some(damage) = &mut damage {
+            damage.advance(&probe, next, &self.cancel)?;
+        }
+        while next < indices.end {
+            let width = usize::try_from((self.budget.read_bytes / MAX_ARTICLE as u64).min(2))
+                .map_err(|_| Error::Budget)?
+                .min(self.budget.requests)
+                .min(indices.end - next);
+            if width == 0 {
+                return Err(Error::Budget);
+            }
+            self.budget.requests -= width;
+            self.budget.read_bytes -= width as u64 * MAX_ARTICLE as u64;
+            let (client, lane, cancel) = (&self.client, self.lane, &self.cancel);
+            let mut batch = stream::iter(next..next + width)
+                .map(|index| async move {
+                    let result = tokio::select! {
+                        () = cancel.cancelled() => return Err(Error::Cancelled),
+                        result = client.body_checked_in_lane(
+                            &post.ids[index], lane, Workload::Health, BodyExpectation::default()
+                        ) => result,
+                    };
+                    Ok((index, result))
+                })
+                .buffered(width);
+            while let Some(result) = batch.next().await {
+                let (index, result) = result?;
+                match result {
+                    Ok(body) => {
+                        let stop = self.cancel.clone();
+                        let body_len = body.data.len() as u64;
+                        let (updated, body) = tokio::task::spawn_blocking(move || {
+                            probe.push(index, &body, &stop)?;
+                            Ok::<_, Error>((probe, body))
+                        })
+                        .await
+                        .map_err(|_| Error::Worker)??;
+                        probe = updated;
+                        if let Some(scratch) = &mut self.scratch {
+                            scratch.record(&post.ids[index], Some(&body)).await?;
+                        }
+                        self.budget.read_bytes += MAX_ARTICLE as u64 - body_len;
+                    }
+                    Err(
+                        error @ (infinidysk_nntp::Error::NotFound
+                        | infinidysk_nntp::Error::CrcMismatch { .. }
+                        | infinidysk_nntp::Error::Yenc(_)),
+                    ) => {
+                        if matches!(error, infinidysk_nntp::Error::NotFound) {
+                            probe.missing[index] = true;
+                            self.budget.read_bytes += MAX_ARTICLE as u64;
+                        }
+                        if let Some(scratch) = &mut self.scratch {
+                            scratch.record(&post.ids[index], None).await?;
+                        }
+                        probe.complete = false;
+                    }
+                    Err(error) => return Err(Error::Provider(error)),
+                }
+            }
+            next += width;
+            if let Some(damage) = &mut damage {
+                damage.advance(&probe, next, &self.cancel)?;
+            }
+        }
+        Ok(probe)
+    }
+}
+
+/// A valid binding uses a separate posting for each nonempty source. An
+/// unknown length can still cover any of the remaining length deficits.
+fn check_candidates(
+    set: &RecoverySet,
+    posts: usize,
+    lengths: impl Iterator<Item = Option<u64>>,
+) -> Result<(), Error> {
+    let mut required = BTreeMap::new();
+    let mut deficit = 0usize;
+    for file in set.files().iter().filter(|file| file.length != 0) {
+        deficit += 1;
+        if deficit > posts {
+            return Err(Error::Binding);
+        }
+        *required.entry(file.length).or_insert(0usize) += 1;
+    }
+    let mut unknown = 0;
+    for length in lengths {
+        match length {
+            None => unknown += 1,
+            Some(length) => {
+                if let Some(count) = required.get_mut(&length)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    deficit -= 1;
+                }
+            }
+        }
+    }
+    if unknown < deficit {
+        return Err(Error::Binding);
+    }
+    Ok(())
+}
+
+/// Every successful binding for this file must use this posting. Even when a
+/// prefix binding takes precedence, bind still requires all imported ID spans.
+fn required_source<'a>(
+    set: &'a RecoverySet,
+    post: &Posted,
+    probe: &Probe,
+    anchors: &[Anchor],
+    source_spans: &[Vec<String>],
+) -> Option<&'a File> {
+    if let Some(anchor) = anchors
+        .iter()
+        .find(|anchor| contains(&post.ids, &anchor.ids))
+    {
+        return set.files().iter().find(|file| {
+            file.id == anchor.proof.file_id
+                && file.length != 0
+                && probe.length.is_none_or(|length| length == file.length)
+        });
+    }
+    if source_spans.iter().any(|span| contains(&post.ids, span)) {
+        return match_prefix(set, probe.length, probe.prefix_hash()).ok();
+    }
+    None
+}
+
+/// Walk checked spans once, closing gaps with the next observed offset or the
+/// bound file length. Trusted geometry can split adjacent gaps, but until all
+/// received BODYs agree with it, only count the bytes bounded by observations.
+#[derive(Default)]
+struct Damage {
+    length: u64,
+    slice: u64,
+    maximum: usize,
+    missing: usize,
+    trusted: bool,
+    next: usize,
+    end: u64,
+    gap: usize,
+    confirmed: bool,
+    last_slice: Option<u64>,
+    stopped: bool,
+}
+
+impl Damage {
+    fn advance(
+        &mut self,
+        probe: &Probe,
+        upto: usize,
+        cancel: &CancellationToken,
+    ) -> Result<(), Error> {
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if self.stopped || probe.length.is_some_and(|length| length != self.length) {
+            return Ok(());
+        }
+        for index in self.next..upto {
+            if let Some(span) = probe.spans[index] {
+                self.close_gap(span.offset);
+                self.end = span.offset + u64::from(span.length);
+                self.stopped |= self.end > self.length;
+                if self.stopped {
+                    break;
+                }
+            } else {
+                self.confirmed = probe.missing[index] && (self.gap == 0 || self.confirmed);
+                self.gap += 1;
+                if !self.trusted && self.gap > 1 {
+                    if self.confirmed {
+                        return Err(Error::Binding);
+                    }
+                    self.stopped = true;
+                    break;
+                }
+            }
+        }
+        self.next = upto;
+        if !self.stopped && upto == probe.spans.len() {
+            self.close_gap(self.length);
+        }
+        if self.missing > self.maximum {
+            return Err(Error::MissingLimit {
+                observed: self.missing,
+                maximum: self.maximum,
+            });
+        }
+        Ok(())
+    }
+
+    fn close_gap(&mut self, offset: u64) {
+        let Some(bytes) = offset.checked_sub(self.end) else {
+            self.stopped = true;
+            return;
+        };
+        if offset > self.length
+            || bytes < self.gap as u64
+            || bytes > self.gap as u64 * MAX_ARTICLE as u64
+        {
+            self.stopped = true;
+            return;
+        }
+        if self.gap != 0 && self.confirmed {
+            let first = (self.end / self.slice).max(self.last_slice.map_or(0, |last| last + 1));
+            let last = (offset - 1) / self.slice;
+            if first <= last {
+                self.missing += usize::try_from(last - first + 1)
+                    .expect("a gap within the bound file fits its PAR2 slice count");
+                self.last_slice = Some(last);
+            }
+        }
+        self.gap = 0;
+    }
+}
+
+fn match_prefix(
+    set: &RecoverySet,
+    length: Option<u64>,
+    prefix: Option<[u8; 16]>,
+) -> Result<&File, Error> {
+    let mut files = set.files().iter().filter(|file| {
+        file.length != 0 && length == Some(file.length) && prefix == Some(file.hash_16k)
+    });
+    let file = files.next().ok_or(Error::Binding)?;
+    if files.next().is_some() {
+        return Err(Error::Binding);
+    }
+    Ok(file)
+}
+
+fn contains_verified_geometry(
+    probe: &Probe,
+    geometry: &Segments,
+    source_spans: &[Vec<String>],
+    ids: &[String],
+) -> bool {
+    if !source_spans.iter().any(|span| contains(ids, span)) || probe.length != Some(geometry.size())
+    {
+        return false;
+    }
+    let mut offset = 0u64;
+    geometry
+        .items
+        .iter()
+        .zip(&probe.spans)
+        .all(|(segment, span)| {
+            let agrees = segment.size != 0
+                && span.is_none_or(|span| span.offset == offset && span.length == segment.size);
+            offset += u64::from(segment.size);
+            agrees
+        })
+}
+
+fn bind_spans(
+    set: &RecoverySet,
+    captures: &[Captured],
+    source_spans: &[Vec<String>],
+) -> Result<BTreeMap<[u8; 16], usize>, Error> {
+    let mut bound = BTreeMap::new();
+    for span in source_spans {
+        // Preflight makes an article ID unique across all posts.
+        let (index, capture) = captures
+            .iter()
+            .enumerate()
+            .find(|(_, capture)| !capture.recovery && capture.matches(span))
+            .ok_or(Error::Binding)?;
+        let file = match_prefix(set, capture.length, capture.first)?;
+        if capture.whole.is_some_and(|hash| hash != file.hash)
+            || bound.insert(file.id, index).is_some_and(|old| old != index)
+        {
+            return Err(Error::Binding);
+        }
+    }
+    Ok(bound)
+}
+
 fn bind(
     set: RecoverySet,
     captures: &[Captured],
     anchors: &[Anchor],
+    source_spans: &[Vec<String>],
     mut budget: DiscoveryBudget,
     cancel: &CancellationToken,
 ) -> Result<Plan, Error> {
@@ -454,6 +1051,7 @@ fn bind(
     }
     let mut sources = Vec::with_capacity(set.files().len());
     let mut used = BTreeSet::new();
+    let span_bindings = bind_spans(&set, captures, source_spans)?;
     for file in set.files() {
         let proof = proof(&set, file)?;
         if file.length == 0 {
@@ -472,13 +1070,20 @@ fn bind(
             .enumerate()
             .filter(|(index, capture)| {
                 !used.contains(index)
-                    && if anchored.is_empty() {
-                        capture.whole == Some(file.hash)
-                            && capture.first == Some(file.hash_16k)
-                            && capture.length == Some(file.length)
-                    } else {
-                        anchored.iter().all(|anchor| capture.matches(&anchor.ids))
-                            && capture.length.is_none_or(|n| n == file.length)
+                    && match span_bindings.get(&file.id) {
+                        Some(bound) => {
+                            index == bound
+                                && anchored.iter().all(|anchor| capture.matches(&anchor.ids))
+                        }
+                        None if anchored.is_empty() => {
+                            capture.whole == Some(file.hash)
+                                && capture.first == Some(file.hash_16k)
+                                && capture.length == Some(file.length)
+                        }
+                        None => {
+                            anchored.iter().all(|anchor| capture.matches(&anchor.ids))
+                                && capture.length.is_none_or(|n| n == file.length)
+                        }
                     }
             })
             .collect();

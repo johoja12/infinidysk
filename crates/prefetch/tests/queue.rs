@@ -3,7 +3,9 @@ use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, NzbFile, Segment, Segm
 use infinidysk_db::{Db, Item};
 use infinidysk_native_cache::{BLOCK, BLOCK_BYTES, Cache, FolderSettings, Settings};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_prefetch::{Operation, Queue, Range, Settings as WarmSettings, State};
+use infinidysk_prefetch::{
+    Automatic, Operation, PolicyOrigin, Queue, Range, Settings as WarmSettings, State,
+};
 use infinidysk_stream::Budget;
 use infinidysk_testkit::{Corpus, LoopbackServer};
 use infinidysk_vfs::{Delivery, Node, Origin, Vfs};
@@ -483,13 +485,63 @@ async fn foreground_wait_interrupts_warming_but_idle_open_does_not_block_it() {
         .await
         .unwrap()
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !q.tick_window(&settings()).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("warming resumes as soon as cancelled replies drain, even with an idle open handle");
+}
+
+#[tokio::test]
+async fn warming_with_an_open_reader_respects_the_shared_article_window() {
+    let t = Temp::new();
+    let (vfs, item, cache, _corpus, server, _) =
+        fixture_geometry(&t, false, 2, 24, 716_800, 64).await;
+    let _foreground = vfs
+        .open(
+            &Node::Item(item.clone()),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-reader".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    assert!(!queue.status().await.waiting_for_playback);
+    let running = {
+        let queue = Arc::clone(&queue);
+        tokio::spawn(async move { queue.tick_window(&settings()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while server.body_commands() < 8 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(75)).await;
+    assert_eq!(
+        server.body_commands(),
+        8,
+        "shared warming cannot fetch beyond eight overlapping articles"
+    );
     assert!(
-        tokio::time::timeout(Duration::from_secs(15), q.tick_window(&settings()))
+        tokio::time::timeout(Duration::from_secs(5), running)
             .await
             .unwrap()
-            .unwrap(),
-        "idle playback handles consume no warming allowance or connections"
+            .unwrap()
+            .unwrap()
     );
+    assert_eq!(cache.stats().await.unwrap().bytes, 2 * BLOCK);
+    assert_eq!(queue.status().await.charged_fill_bytes, 2 * BLOCK);
 }
 
 async fn member_warming_case(encrypted: bool) {
@@ -609,7 +661,7 @@ async fn warming_reports_the_exact_confirmed_missing_slice_for_health_repair() {
             "/unused",
         )
         .with_native_cache(Some(cache))
-        .with_report(Arc::new(move |id, index, fault| {
+        .with_report(Arc::new(move |id, _, index, fault| {
             reported.lock().unwrap().push((id, index, fault));
         })),
     );
@@ -733,11 +785,23 @@ async fn retained_verified_articles_warm_final_media_without_provider_or_wire_re
     let t = Temp::new();
     let (vfs, item, cache, corpus, server, client) = fixture(&t, false).await;
     let decoded = Arc::new(infinidysk_stream::Cache::new(true, 16_000_000));
-    for (article, data) in corpus.articles.iter().zip(corpus.data.chunks(256 * 1024)) {
+    for (index, (article, data)) in corpus
+        .articles
+        .iter()
+        .zip(corpus.data.chunks(256 * 1024))
+        .enumerate()
+    {
         decoded.insert_revision(
             &article.message_id,
             infinidysk_nntp::RepairRevision::Base,
-            bytes::Bytes::copy_from_slice(data),
+            &infinidysk_nntp::Body {
+                data: bytes::Bytes::copy_from_slice(data),
+                offset: index as u64 * (256 * 1024),
+                file_size: corpus.data.len() as u64,
+                part: Some(u32::try_from(index + 1).unwrap()),
+                total: Some(u32::try_from(corpus.articles.len()).unwrap()),
+                announced: data.len() as u64,
+            },
         );
     }
     client.replace([]);
@@ -863,6 +927,83 @@ async fn watched_full_file_keeps_its_lane_until_all_remaining_bytes_are_cached()
 }
 
 #[tokio::test]
+async fn playback_full_file_warm_saves_a_future_block_before_verifying_the_prefix() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 80, 1024 * 1024, 32).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let job = queue
+        .enqueue_automatic_origin(
+            Automatic {
+                item: item.id,
+                ranges: &[Range {
+                    start: 0,
+                    end: key.size(),
+                }],
+                priority: 90,
+                intent: Uuid::new_v4(),
+                revision: key.revision(),
+                scope: &"a".repeat(64),
+            },
+            PolicyOrigin {
+                viewer_name: None,
+                source_title: None,
+                source_path: None,
+                source: "playback".into(),
+                server: "fixture-server".into(),
+                viewer: "fixture-viewer".into(),
+                observed_at: 0,
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut reader = vfs
+        .open(
+            &Node::Item(item.clone()),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reader.seek(SeekFrom::Start(BLOCK)).await.unwrap();
+    reader.read_exact(&mut [0]).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !queue.tick_window(&settings()).await.unwrap() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let lease = cache.lease(key).unwrap();
+    let future_block = 18;
+    let start = usize::try_from(future_block).unwrap() * BLOCK_BYTES;
+    assert_eq!(
+        cache.get(&lease, future_block).await.unwrap().as_ref(),
+        &corpus.data[start..start + BLOCK_BYTES]
+    );
+    assert!(cache.get(&lease, 0).await.is_none());
+    let status = queue.status().await;
+    assert_eq!(status.jobs[0].id, job.id);
+    assert_eq!(status.jobs[0].state, State::Queued);
+    assert_eq!(status.jobs[0].verified_bytes, 0);
+    assert_eq!(status.charged_fill_bytes, BLOCK);
+
+    drop(reader);
+    assert!(queue.tick(&settings()).await.unwrap());
+    assert!(cache.get(&lease, 0).await.is_some());
+    assert_eq!(queue.status().await.jobs[0].verified_bytes, BLOCK);
+}
+
+#[tokio::test]
 async fn cache_recovery_holds_warming_without_provider_or_daily_allowance_consumption() {
     let t = Temp::new();
     let (vfs, item, cache, _corpus, server, client) = fixture(&t, false).await;
@@ -914,7 +1055,7 @@ async fn actual_uncached_playback_ranges_become_durable_urgent_backfills_without
     let (vfs, item, cache, corpus, _server, _client) = fixture_sized(&t, false, 0, 96).await;
     let queue = Queue::load(vfs.db().clone(), vfs.clone()).await.unwrap();
     let mut held = Vec::new();
-    while let Some(permit) = cache.try_buffer() {
+    while let Some(permit) = cache.playback_buffer().await {
         held.push(permit);
     }
     let origin = Origin {
@@ -1013,6 +1154,7 @@ async fn actual_uncached_playback_ranges_become_durable_urgent_backfills_without
     queue.reconcile_automatic(None, None).await.unwrap();
     queue.observe_reads(&settings()).await.unwrap();
     assert!(queue.tick(&settings()).await.unwrap());
+    queue.reconcile_cached_gaps().await.unwrap();
     let status = queue.status().await;
     assert_eq!(
         status
@@ -1021,8 +1163,7 @@ async fn actual_uncached_playback_ranges_become_durable_urgent_backfills_without
             .find(|j| j.id == id)
             .unwrap()
             .verified_bytes,
-        BLOCK,
-        "own-file backfill precedes a full-file policy"
+        0
     );
     assert_eq!(
         status
@@ -1031,8 +1172,32 @@ async fn actual_uncached_playback_ranges_become_durable_urgent_backfills_without
             .find(|j| j.id == full.id)
             .unwrap()
             .verified_bytes,
-        0
+        BLOCK,
+        "manual full-file warming owns the next turn"
     );
+    let status = queue.status().await;
+    assert_eq!(
+        status.jobs.iter().find(|j| j.id == id).unwrap().ranges,
+        vec![Range {
+            start: BLOCK,
+            end: 4 * BLOCK
+        }],
+        "reconciliation trims the gap before the scheduler can choose it"
+    );
+    queue.control(full.id, Operation::Pause).await.unwrap();
+    assert!(queue.tick(&settings()).await.unwrap());
+    let status = queue.status().await;
+    assert_eq!(
+        status
+            .jobs
+            .iter()
+            .find(|j| j.id == id)
+            .unwrap()
+            .source_bytes,
+        BLOCK,
+        "a paused full-file job leaves the gap runnable"
+    );
+    queue.control(full.id, Operation::Resume).await.unwrap();
     queue
         .observe_backfills(&WarmSettings::default())
         .await
@@ -1050,13 +1215,150 @@ async fn actual_uncached_playback_ranges_become_durable_urgent_backfills_without
 }
 
 #[tokio::test]
+async fn admission_queues_only_ranges_missing_from_cache_and_pending_gap_fills() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) = fixture_sized(&t, false, 0, 192).await;
+    let queue = Queue::load(vfs.db().clone(), vfs.clone()).await.unwrap();
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key).unwrap();
+
+    let first_gap = Range {
+        start: 4 * BLOCK,
+        end: 8 * BLOCK,
+    };
+    let second_gap = Range {
+        start: 9 * BLOCK,
+        end: 10 * BLOCK,
+    };
+    let mut original = None;
+    for (start, publish, expected) in [
+        (0, 0..4, vec![]),
+        (4, 0..0, vec![first_gap.clone()]),
+        (6, 8..9, vec![first_gap.clone(), second_gap.clone()]),
+        (6, 0..0, vec![first_gap, second_gap]),
+    ] {
+        let mut held = Vec::new();
+        while let Some(permit) = cache.playback_buffer().await {
+            held.push(permit);
+        }
+        let mut reader = vfs
+            .open(
+                &Node::Item(item.clone()),
+                Origin {
+                    delivery: Delivery::Fuse,
+                    client: "fixture-player".into(),
+                    player: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        reader.seek(SeekFrom::Start(start * BLOCK)).await.unwrap();
+        reader
+            .read_exact(&mut vec![0; 4 * BLOCK_BYTES])
+            .await
+            .unwrap();
+        drop(reader);
+        drop(held);
+        assert!(vfs.backfills().stats().0 > 0);
+
+        for block in publish {
+            let start = block * BLOCK_BYTES;
+            let bytes = bytes::Bytes::copy_from_slice(&corpus.data[start..start + BLOCK_BYTES]);
+            assert!(cache.put(&lease, block as u64, bytes).await.unwrap());
+        }
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        queue.observe_backfills(&settings()).await.unwrap();
+        let status = queue.status().await;
+        assert_eq!(status.pending_backfills, 0);
+        assert!(status.history.is_empty());
+        assert_eq!(status.jobs.len(), usize::from(!expected.is_empty()));
+        if let Some(job) = status.jobs.first() {
+            assert_eq!(job.id, *original.get_or_insert(job.id));
+            assert_eq!(job.ranges, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn covered_gap_retires_even_with_a_full_file_warm_queued() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, server, _) = fixture_sized(&t, false, 0, 96).await;
+    let queue = Queue::load(vfs.db().clone(), vfs.clone()).await.unwrap();
+    let full = enqueue(&queue, &item).await;
+    let mut held = Vec::new();
+    while let Some(permit) = cache.playback_buffer().await {
+        held.push(permit);
+    }
+    let mut playback = vfs
+        .open(
+            &Node::Item(item.clone()),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let mut data = vec![0; 4 * infinidysk_native_cache::BLOCK_BYTES];
+    playback.read_exact(&mut data).await.unwrap();
+    drop(playback);
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    queue.observe_backfills(&settings()).await.unwrap();
+
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key).unwrap();
+    let (blocks, _) = corpus.data[..data.len()].as_chunks::<BLOCK_BYTES>();
+    for (index, chunk) in blocks.iter().enumerate() {
+        assert!(
+            cache
+                .put(&lease, index as u64, bytes::Bytes::copy_from_slice(chunk))
+                .await
+                .unwrap()
+        );
+    }
+    drop(lease);
+    let before = server.body_commands();
+    queue.pause(true).await.unwrap();
+    queue.reconcile_cached_gaps().await.unwrap();
+    let paused = queue.status().await;
+    let gap = paused
+        .jobs
+        .iter()
+        .find(|job| job.family == infinidysk_prefetch::Family::Backfill)
+        .unwrap();
+    assert_eq!(gap.state, State::Queued);
+    queue.pause(false).await.unwrap();
+    queue.reconcile_cached_gaps().await.unwrap();
+
+    let queue = Queue::load(vfs.db().clone(), vfs.clone()).await.unwrap();
+    let status = queue.status().await;
+    assert!(status.jobs.iter().all(|job| job.id != gap.id));
+    assert!(status.history_available);
+    assert!(status.history.iter().all(|event| event.job.id != gap.id));
+    assert_eq!(
+        status
+            .jobs
+            .iter()
+            .find(|job| job.id == full.id)
+            .unwrap()
+            .state,
+        State::Queued
+    );
+    assert_eq!(server.body_commands(), before);
+}
+
+#[tokio::test]
 async fn backfill_admission_fences_changed_sources_and_keeps_hints_after_database_failure() {
     for changed_source in [true, false] {
         let t = Temp::new();
         let (vfs, item, cache, _corpus, _server, _client) = fixture_sized(&t, false, 0, 64).await;
         let queue = Queue::load(vfs.db().clone(), vfs.clone()).await.unwrap();
         let mut held = Vec::new();
-        while let Some(permit) = cache.try_buffer() {
+        while let Some(permit) = cache.playback_buffer().await {
             held.push(permit);
         }
         let mut reader = vfs
@@ -1358,3 +1660,6 @@ async fn deep_warming_window_cancels_without_committing_inflight_articles() {
     assert_eq!(cache.stats().await.unwrap().bytes, 0);
     assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
 }
+
+#[path = "queue/publication.rs"]
+mod publication;

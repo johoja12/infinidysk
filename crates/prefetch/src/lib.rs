@@ -3,23 +3,25 @@
 mod attribution;
 pub use attribution::{Attribution, BackfillAttribution, PolicyOrigin, ReportedViewer};
 mod backfill;
+mod demand;
 mod lead;
 mod rates;
 pub use rates::Rate;
 mod watched;
 use sha2::{Digest as _, Sha256};
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+    Arc, PoisonError,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, bail, ensure};
 use bytes::Bytes;
 use infinidysk_core::ItemId;
 use infinidysk_db::{Db, Recheck, now_ms};
-use infinidysk_native_cache::BLOCK;
+use infinidysk_native_cache::{BLOCK, Error as CacheError};
 use infinidysk_vfs::Vfs;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
@@ -28,6 +30,8 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 const MAX_JOBS: usize = 1000;
+const SHARED_WARM_ARTICLES: usize = 8;
+const SHARED_WARM_BLOCKS: u64 = 2;
 const MAX_RANGES: usize = 64;
 const RETRY_MS: i64 = 5 * 60 * 1000;
 const EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -244,6 +248,7 @@ pub struct History {
 )]
 pub struct Status {
     pub paused: bool,
+    pub waiting_for_playback: bool,
     pub recovery_mode: bool,
     pub pending_backfills: usize,
     pub rates: Vec<Rate>,
@@ -271,16 +276,29 @@ pub enum Operation {
     Retry,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmingMode {
+    Idle,
+    Shared(usize),
+    Held,
+}
+
 pub struct Queue {
     db: Db,
     vfs: Arc<Vfs>,
     ledger: Mutex<Ledger>,
     /// A step holds this across its I/O. Controls use the ledger only and stay responsive.
-    step: Mutex<()>,
+    step: Arc<Mutex<()>>,
+    automatic_turn: AtomicUsize,
+    last_turn_manual: AtomicBool,
+    needs_gap_compaction: AtomicBool,
+    gap_sweep_cursor: AtomicUsize,
     changed: Notify,
     wire: Arc<infinidysk_nntp::wire::Budget>,
     watched: Mutex<watched::Tracker>,
     lead: Mutex<lead::Lead>,
+    /// Sync: [`Self::warming_mode`] runs outside async contexts and never awaits.
+    demand: std::sync::Mutex<demand::Demand>,
     uncertain: AtomicBool,
     rates: rates::Window,
 }
@@ -346,11 +364,16 @@ impl Queue {
             db,
             vfs,
             ledger: Mutex::new(ledger),
-            step: Mutex::new(()),
+            step: Arc::new(Mutex::new(())),
+            automatic_turn: AtomicUsize::new(0),
+            last_turn_manual: AtomicBool::new(false),
+            needs_gap_compaction: AtomicBool::new(true),
+            gap_sweep_cursor: AtomicUsize::new(0),
             changed: Notify::new(),
             wire,
             watched: Mutex::default(),
             lead: Mutex::default(),
+            demand: std::sync::Mutex::default(),
             uncertain: AtomicBool::new(false),
             rates: rates::Window::default(),
         });
@@ -415,10 +438,19 @@ impl Queue {
                 ));
             }
         }
+        let encode_started = std::time::Instant::now();
         let raw = serde_json::to_string(&next)?;
+        let write_started = std::time::Instant::now();
         let _writing = self.db.write_permit().await;
         self.uncertain.store(true, Ordering::Release);
         self.db.save_prefetch(&raw, &events).await?;
+        tracing::debug!(
+            jobs = next.jobs.len(),
+            ledger_bytes = raw.len(),
+            encode_ms = write_started.duration_since(encode_started).as_secs_f64() * 1000.0,
+            persist_ms = write_started.elapsed().as_secs_f64() * 1000.0,
+            "warming ledger saved"
+        );
         *current = next;
         self.uncertain.store(false, Ordering::Release);
         self.changed.notify_waiters();
@@ -441,16 +473,18 @@ impl Queue {
             self.rates
                 .snapshot(std::time::Instant::now(), now_ms(), self.wire.received());
         rates.retain(|r| {
-            !ledger.paused
-                && ledger
-                    .jobs
-                    .iter()
-                    .any(|j| j.id == r.job && j.run == r.run && j.state == State::Queued)
+            r.active
+                || !ledger.paused
+                    && ledger
+                        .jobs
+                        .iter()
+                        .any(|j| j.id == r.job && j.run == r.run && j.state == State::Queued)
         });
         Status {
             rates,
             recent_wire_bytes_per_second,
             paused: ledger.paused,
+            waiting_for_playback: !ledger.paused && self.warming_mode() == WarmingMode::Held,
             pending_backfills: self.vfs.backfills().stats().0,
             dropped_backfills: self.vfs.backfills().stats().1,
             recovery_mode: self
@@ -508,7 +542,8 @@ impl Queue {
                 Some((request.scope, request.revision, Family::Plex)),
                 attribution,
             )
-            .await?;
+            .await?
+            .context("Plex warming admission skipped")?;
         if job.state == State::Complete {
             let item = self
                 .db
@@ -613,7 +648,8 @@ impl Queue {
             automatic,
             &Attribution::default(),
         )
-        .await
+        .await?
+        .context("warming admission skipped")
     }
     async fn admit_attributed(
         &self,
@@ -623,7 +659,7 @@ impl Queue {
         intent: Uuid,
         automatic: Option<(&str, &str, Family)>,
         attribution: &Attribution,
-    ) -> anyhow::Result<Job> {
+    ) -> anyhow::Result<Option<Job>> {
         ensure!(attribution.valid(), "invalid warming attribution");
         ensure!(priority <= 100, "invalid prefetch priority");
         let item = self
@@ -642,23 +678,78 @@ impl Queue {
                 "prediction source revision changed"
             );
         }
-        let ranges = normalize(ranges, key.size())?;
+        let mut ranges = normalize(ranges, key.size())?;
+        let cache = self
+            .vfs
+            .native_cache()
+            .context("native cache must be available before warming")?;
         ensure!(
-            self.vfs.native_cache().is_some(),
-            "native cache must be available before warming"
+            automatic.is_none() || cache.meets_file_minimum(key.size()),
+            "source is below the cache minimum"
         );
+        let backfill_scope = automatic
+            .filter(|(_, _, family)| *family == Family::Backfill)
+            .map(|(scope, _, _)| scope);
         let mut current = self.lock_ledger().await?;
+        let now = now_ms();
+        if let Some(scope) = backfill_scope
+            && let Some(remaining) = backfill::uncovered_for_admission(
+                &ranges,
+                cache.coverage(&key).await?,
+                &current.jobs,
+                &key,
+                scope,
+                now,
+            )
+        {
+            if remaining.is_empty() {
+                return Ok(None);
+            }
+            ranges = remaining;
+        }
+        // Never edit ranges while the executor owns a selected job.
+        let idle_step = backfill_scope.and_then(|_| self.step.try_lock().ok());
         if let Some(existing) = current.jobs.iter().find(|j| {
             j.item == key.item()
                 && j.revision == key.revision()
                 && j.intent == intent
+                && !(backfill_scope.is_some()
+                    && matches!(j.state, State::Superseded | State::Queued | State::Paused))
                 && j.ranges == ranges
                 && (automatic.is_some()
                     || matches!(j.state, State::Queued | State::Paused | State::Complete))
         }) {
-            return Ok(existing.clone());
+            return Ok(Some(existing.clone()));
         }
         let mut next = current.clone();
+        if idle_step.is_some()
+            && let Some(scope) = backfill_scope
+            && let Some((job, changed)) = next.jobs.iter_mut().find_map(|job| {
+                if !runnable(job, now)
+                    || job.item != key.item()
+                    || job.revision != key.revision()
+                    || job.automatic_scope.as_deref() != Some(scope)
+                    || job.attribution != *attribution
+                {
+                    return None;
+                }
+                let merged = merge_pending_gap(job, &ranges)?;
+                let changed = merged != job.ranges;
+                if changed {
+                    job.offset = merged[0].start;
+                    job.ranges = merged;
+                    job.expires_at = job.expires_at.max(now + EXPIRY_MS);
+                }
+                Some((job.clone(), changed))
+            })
+        {
+            if changed {
+                self.save(&mut current, next).await?;
+            }
+            return Ok(Some(job));
+        }
+        let deferred_compaction = backfill_scope.is_some() && idle_step.is_none();
+        drop(idle_step);
         // Keep bounded terminal history, never discard a pending job to admit another.
         if next.jobs.len() >= MAX_JOBS
             && let Some(i) = next
@@ -669,7 +760,6 @@ impl Queue {
             next.jobs.remove(i);
         }
         ensure!(next.jobs.len() < MAX_JOBS, "prefetch queue is full");
-        let now = now_ms();
         let job = Job {
             id: Uuid::new_v4(),
             item: key.item(),
@@ -697,8 +787,11 @@ impl Queue {
         };
         next.jobs.push(job.clone());
         self.save(&mut current, next).await?;
+        if deferred_compaction {
+            self.needs_gap_compaction.store(true, Ordering::Relaxed);
+        }
         drop(current);
-        Ok(job)
+        Ok(Some(job))
     }
     pub async fn control(&self, id: Uuid, operation: Operation) -> anyhow::Result<()> {
         self.control_attributed(id, operation, None).await
@@ -794,6 +887,10 @@ impl Queue {
             }
             let key = self.vfs.cache_key(&item).await?;
             if key.size() == 0
+                || self
+                    .vfs
+                    .native_cache()
+                    .is_some_and(|cache| !cache.meets_file_minimum(key.size()))
                 || u128::from(served) * 100
                     < u128::from(key.size()) * u128::from(settings.finish_watched.percent)
             {
@@ -834,14 +931,82 @@ impl Queue {
     pub async fn changed(&self) {
         self.changed.notified().await;
     }
-    fn foreground(&self) -> bool {
-        self.vfs.foreground_pending()
-            || self
-                .vfs
-                .sessions()
-                .open()
-                .iter()
-                .any(|s| s.waiting().is_some_and(|d| d >= Duration::from_millis(25)))
+    /// Items Plex verified as playing, trusted for `ttl`. Warming keeps yielding to
+    /// them even when they read as fast as a bulk transfer.
+    pub fn set_verified_playback(&self, items: HashSet<ItemId>, ttl: Duration) {
+        let now = Instant::now();
+        self.demand
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .set_playing(items, now + ttl);
+    }
+
+    fn warming_mode(&self) -> WarmingMode {
+        let now = Instant::now();
+        let open = self.vfs.sessions().open();
+        let any_open = !open.is_empty();
+        // Bulk transfers neither hold warming nor make it share: the idle warming
+        // window already keeps a quarter of the providers free and drops to its floor
+        // while foreground reads wait for them.
+        let sessions: Vec<_> = {
+            let mut demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
+            if any_open && demand.due(now) {
+                demand.sample(&self.vfs.sessions().playback(), now, SystemTime::now());
+            }
+            let kept = open
+                .into_iter()
+                .filter(|s| !demand.bulk(&s.client, s.item, now))
+                .collect();
+            drop(demand);
+            kept
+        };
+        let only_bulk = any_open && sessions.is_empty();
+        let waiting = sessions
+            .iter()
+            .filter_map(|session| session.waiting())
+            .max();
+        if waiting.is_some_and(|age| age >= Duration::from_millis(25)) {
+            return WarmingMode::Held;
+        }
+        let demand = waiting.is_some() || (!only_bulk && self.vfs.foreground_pending());
+        if demand || !sessions.is_empty() {
+            let window = self.vfs.shared_warming_window(SHARED_WARM_ARTICLES);
+            if window > 0 {
+                return WarmingMode::Shared(window);
+            }
+        }
+        if demand {
+            WarmingMode::Held
+        } else {
+            WarmingMode::Idle
+        }
+    }
+
+    fn playback_position(&self, item: ItemId, size: u64) -> Option<u64> {
+        let reads = self.vfs.sessions().open();
+        let demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        reads
+            .iter()
+            .filter(|read| {
+                read.item == item
+                    && read.size == size
+                    && read.served() > 0
+                    && !demand.bulk(&read.client, item, now)
+            })
+            .map(|read| read.pos())
+            .filter(|&position| position < size)
+            .min()
+    }
+
+    fn warming_interrupted(&self, started: WarmingMode) -> bool {
+        match self.warming_mode() {
+            WarmingMode::Held => true,
+            // A shared turn has a fixed ceiling. Resize between turns so a
+            // transient capacity sample cannot repeatedly cancel the same block.
+            WarmingMode::Shared(_) => started == WarmingMode::Idle,
+            WarmingMode::Idle => false,
+        }
     }
     /// One block at most. The caller owns process cancellation and current settings.
     pub async fn tick(&self, settings: &Settings) -> anyhow::Result<bool> {
@@ -856,13 +1021,15 @@ impl Queue {
     }
 
     async fn tick_bounded(&self, settings: &Settings, blocks: u64) -> anyhow::Result<bool> {
-        let Ok(_step) = self.step.try_lock() else {
+        let Ok(mut step) = self.step.clone().try_lock_owned() else {
             return Ok(false);
         };
         self.wire
             .configure(settings.enabled, settings.daily_wire_bytes);
+        let mode = self.warming_mode();
         if !settings.enabled
-            || self.foreground()
+            || mode == WarmingMode::Held
+            || matches!(mode, WarmingMode::Shared(_)) && !self.vfs.warming_drained()
             || self
                 .vfs
                 .native_cache()
@@ -894,33 +1061,44 @@ impl Queue {
                     dirty = true;
                 }
             }
-            let job = next
-                .jobs
-                .iter()
-                .filter(|j| j.state == State::Queued && j.next_attempt <= now)
-                .min_by_key(|j| {
-                    let full =
-                        j.ranges.len() == 1 && j.ranges[0].start == 0 && j.ranges[0].end == j.size;
-                    (
-                        !(full || j.family == Family::Backfill)
-                            || !protected.contains(&ItemId(j.item)),
-                        std::cmp::Reverse(j.priority),
-                        j.updated_at,
-                        j.created_at,
-                        j.id,
-                    )
-                })
-                .cloned();
+            if let Some(cache) = self.vfs.native_cache() {
+                for job in &mut next.jobs {
+                    if job.state == State::Queued
+                        && job.automatic_scope.is_some()
+                        && !cache.meets_file_minimum(job.size)
+                    {
+                        job.state = State::Superseded;
+                        job.reason = Some("Source is below the cache minimum".into());
+                        job.updated_at = now;
+                        dirty = true;
+                    }
+                }
+            }
+            if self.needs_gap_compaction.load(Ordering::Relaxed) {
+                dirty |= compact_pending_gaps(&mut next.jobs, now);
+            }
+            let job = select_job(
+                &next.jobs,
+                now,
+                &protected,
+                self.automatic_turn.load(Ordering::Relaxed),
+                self.last_turn_manual.load(Ordering::Relaxed),
+            )
+            .map(|(job, next_turn)| (job.clone(), next_turn));
             if dirty {
                 self.save(&mut current, next).await?;
             }
+            self.needs_gap_compaction.store(false, Ordering::Relaxed);
             drop(current);
             job
         };
-        let Some(mut job) = selected else {
+        let Some((mut job, next_turn)) = selected else {
             return Ok(false);
         };
-        let _rate = self
+        self.last_turn_manual
+            .store(job.automatic_scope.is_none(), Ordering::Relaxed);
+        self.automatic_turn.store(next_turn, Ordering::Relaxed);
+        let mut rate = self
             .rates
             .begin(job.id, job.run, std::time::Instant::now(), now_ms());
         let source = self.db.item(ItemId(job.item)).await?;
@@ -942,8 +1120,24 @@ impl Queue {
         let Some(lease) = cache.lease(key.clone()) else {
             return Ok(false);
         };
-        let block = job.offset / BLOCK;
-        if let Some(bytes) = cache.get(&lease, block).await {
+        if untouched_gap(&job)
+            && let Ok(coverage) = cache.coverage(&key).await
+            && let Some(ranges) = backfill::trim_covered(&job.ranges, &coverage, job.size)
+        {
+            self.update_unstarted_gap(&job, ranges).await?;
+            return Ok(true);
+        }
+        let mut offset = job.offset;
+        if full_file_warm(&job)
+            && automatic_lane(&job) == AutomaticLane::Playback
+            && let Some(position) = self.playback_position(ItemId(job.item), job.size)
+            && let Ok(coverage) = cache.coverage(&key).await
+            && let Some(ahead) = lead::ahead(position, offset, job.size, &coverage)
+        {
+            offset = ahead;
+        }
+        let ahead = offset != job.offset;
+        if !ahead && let Some(bytes) = cache.get(&lease, offset / BLOCK).await {
             self.checkpoint(&job, bytes.len() as u64, false).await?;
             return Ok(true);
         }
@@ -962,12 +1156,22 @@ impl Queue {
             drop(current);
             return Ok(false);
         }
+        if self.warming_interrupted(mode) {
+            return Ok(false);
+        }
+        let (shared_window, blocks) = match mode {
+            WarmingMode::Shared(window) => (Some(window), blocks.min(SHARED_WARM_BLOCKS)),
+            _ => (None, blocks),
+        };
+        // Speculative fills use one block. Re-evaluate the active read position
+        // and catalogue coverage before selecting the next one.
+        let blocks = if ahead { 1 } else { blocks };
         let mut end = job.ranges[job.range]
             .end
-            .min(job.offset.saturating_add(blocks * BLOCK));
+            .min(offset.saturating_add(blocks * BLOCK));
         if blocks > 1 {
             // A cached block starts a new step: cache hits never consume source allowance.
-            let next = job.offset.saturating_add(BLOCK);
+            let next = offset.saturating_add(BLOCK);
             if let Some(cached) = cache
                 .coverage(&key)
                 .await?
@@ -997,30 +1201,34 @@ impl Queue {
                 return Ok(false);
             }
             let available = settings.daily_fill_bytes.saturating_sub(current.charged);
-            if end - job.offset > available {
-                end = job
-                    .offset
-                    .saturating_add(available / BLOCK * BLOCK)
-                    .min(end);
+            if end - offset > available {
+                end = offset.saturating_add(available / BLOCK * BLOCK).min(end);
             }
-            if end <= job.offset {
+            if end <= offset {
                 return Ok(false);
             }
             let mut next = current.clone();
-            next.charged = next.charged.saturating_add(end - job.offset);
+            next.charged = next.charged.saturating_add(end - offset);
             self.save(&mut current, next).await?;
             drop(current);
         }
         let mut reader = self
             .vfs
-            .open_warming(&source, usize::from(settings.connections_per_job))
+            .open_warming(
+                &source,
+                usize::from(settings.connections_per_job),
+                shared_window,
+            )
             .await?;
         reader.set_end(end);
         let mut seek = true;
         let mut permit = Some(permit);
         let mut progressed = false;
-        while job.offset < end {
-            let length = BLOCK.min(end - job.offset);
+        while offset < end {
+            if self.warming_interrupted(mode) {
+                return Ok(progressed);
+            }
+            let length = BLOCK.min(end - offset);
             let Some(reserved) = permit.take().or_else(|| cache.try_buffer()) else {
                 return Ok(progressed);
             };
@@ -1028,7 +1236,7 @@ impl Queue {
             let mut bytes = vec![0; usize::try_from(length)?];
             let transfer = async {
                 if seek {
-                    reader.seek(std::io::SeekFrom::Start(job.offset)).await?;
+                    reader.seek(std::io::SeekFrom::Start(offset)).await?;
                     seek = false;
                 }
                 reader.read_exact(&mut bytes).await?;
@@ -1037,7 +1245,7 @@ impl Queue {
             let interrupted = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    if self.foreground() {
+                    if self.warming_interrupted(mode) {
                         break;
                     }
                     let ledger = self.ledger.lock().await;
@@ -1079,8 +1287,9 @@ impl Queue {
                     .await?;
                 return Ok(true);
             }
-            // Serialize publication against pause/cancel. No job can report completed bytes
-            // before the complete block is safely published by the cache.
+            // Admit publication against pause/cancel, then release the control ledger
+            // before storage I/O. The owned write may finish after a pause; checkpoint
+            // revalidates controls before acknowledging its durable bytes.
             let ledger = self.ledger.lock().await;
             if ledger.paused
                 || !ledger
@@ -1090,17 +1299,63 @@ impl Queue {
             {
                 return Ok(false);
             }
-            let published = cache
-                .put_reserved(&lease, job.offset / BLOCK, Bytes::from(bytes), reserved)
-                .await;
             drop(ledger);
+            // The publication owns admission and activity until durability is known,
+            // even if a policy change cancels this window. No replacement step can
+            // fetch the same block while this write is still finishing.
+            let publication_started = std::time::Instant::now();
+            let publication = tokio::spawn({
+                let cache = cache.clone();
+                let lease = lease.clone();
+                async move {
+                    let published = cache
+                        .put_reserved_background(
+                            &lease,
+                            offset / BLOCK,
+                            Bytes::from(bytes),
+                            reserved,
+                        )
+                        .await;
+                    (published, step, rate)
+                }
+            });
+            let (published, admitted_step, active_rate) = publication.await?;
+            step = admitted_step;
+            rate = active_rate;
             if matches!(published, Ok(true)) {
-                self.checkpoint(&job, length, true).await?;
-                tracing::debug!(job=%job.id, offset=job.offset, bytes=length, source_ms,
-                total_ms=started.elapsed().as_millis(), "warming block committed");
-                job.offset += length;
+                let checkpoint_started = std::time::Instant::now();
+                if ahead {
+                    // Keep the durable full-file cursor in place. It still verifies
+                    // this block when it arrives here, as it does playback writes.
+                    self.rates
+                        .record(job.id, job.run, length, Instant::now(), now_ms());
+                } else {
+                    self.checkpoint(&job, length, true).await?;
+                    job.offset += length;
+                }
+                tracing::debug!(job=%job.id, offset, ahead, bytes=length, source_ms,
+                    publication_ms=checkpoint_started.duration_since(publication_started).as_millis(),
+                    checkpoint_ms=checkpoint_started.elapsed().as_millis(),
+                    total_ms=started.elapsed().as_millis(), "warming block committed");
+                offset += length;
                 progressed = true;
             } else {
+                let (delay_ms, reason) = match published {
+                    Err(CacheError::WriteInProgress) => {
+                        (1000, "Cache block is already being written")
+                    }
+                    Err(error) => {
+                        tracing::warn!(job=%job.id, reason=%std::error::Error::source(&error).unwrap_or(&error), "Warming cache publication failed");
+                        (
+                            RETRY_MS,
+                            "Cache publication failed; check storage diagnostics",
+                        )
+                    }
+                    Ok(_) => (
+                        RETRY_MS,
+                        "Cache publication declined; check writable cache folders and storage policy",
+                    ),
+                };
                 let mut current = self.lock_ledger().await?;
                 let mut next = current.clone();
                 if let Some(j) = next
@@ -1108,12 +1363,9 @@ impl Queue {
                     .iter_mut()
                     .find(|j| j.id == job.id && j.state == State::Queued)
                 {
-                    j.next_attempt = now_ms() + RETRY_MS;
                     j.updated_at = now_ms();
-                    j.reason = Some(
-                        "Cache publication deferred; check storage capacity and availability"
-                            .to_owned(),
-                    );
+                    j.next_attempt = j.updated_at + delay_ms;
+                    j.reason = Some(reason.to_owned());
                 }
                 self.save(&mut current, next).await?;
                 drop(current);
@@ -1141,6 +1393,9 @@ impl Queue {
     }
     async fn checkpoint(&self, original: &Job, bytes: u64, source: bool) -> anyhow::Result<()> {
         let mut current = self.lock_ledger().await?;
+        if current.paused {
+            return Ok(());
+        }
         let mut next = current.clone();
         let Some(job) = next.jobs.iter_mut().find(|j| {
             j.id == original.id
@@ -1219,6 +1474,160 @@ impl Queue {
         result
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutomaticLane {
+    Playback,
+    Gap,
+    Prediction,
+}
+
+// Four playback, two gap, and one prediction turn per cycle when all lanes are busy.
+const AUTOMATIC_TURNS: [AutomaticLane; 7] = [
+    AutomaticLane::Playback,
+    AutomaticLane::Gap,
+    AutomaticLane::Playback,
+    AutomaticLane::Prediction,
+    AutomaticLane::Playback,
+    AutomaticLane::Gap,
+    AutomaticLane::Playback,
+];
+
+fn automatic_lane(job: &Job) -> AutomaticLane {
+    match job.family {
+        Family::Backfill => AutomaticLane::Gap,
+        Family::Read => AutomaticLane::Playback,
+        Family::Plex
+            if full_file_warm(job)
+                && job
+                    .attribution
+                    .policy
+                    .as_ref()
+                    .is_some_and(|origin| origin.source == "playback") =>
+        {
+            AutomaticLane::Playback
+        }
+        Family::Plex => AutomaticLane::Prediction,
+    }
+}
+
+fn select_job<'a>(
+    jobs: &'a [Job],
+    now: i64,
+    protected: &HashSet<ItemId>,
+    automatic_turn: usize,
+    last_turn_manual: bool,
+) -> Option<(&'a Job, usize)> {
+    let ready = || jobs.iter().filter(|j| runnable(j, now));
+    let rank = |j: &Job| {
+        (
+            !(full_file_warm(j) || j.family == Family::Backfill)
+                || !protected.contains(&ItemId(j.item)),
+            std::cmp::Reverse(j.priority),
+            j.updated_at,
+            j.created_at,
+            j.id,
+        )
+    };
+    let manual = ready()
+        .filter(|j| j.automatic_scope.is_none())
+        .min_by_key(|j| rank(j));
+    if let Some(manual) = manual.filter(|_| !last_turn_manual) {
+        return Some((manual, automatic_turn));
+    }
+    let full: HashSet<_> = ready()
+        .filter(|j| full_file_warm(j))
+        .map(|j| (j.item, j.revision.as_str(), j.size))
+        .collect();
+    let mut best = [None; 3];
+    for job in ready().filter(|j| j.automatic_scope.is_some()) {
+        if job.family == Family::Backfill
+            && full.contains(&(job.item, job.revision.as_str(), job.size))
+        {
+            continue;
+        }
+        let lane = &mut best[automatic_lane(job) as usize];
+        if lane.is_none_or(|current| rank(job) < rank(current)) {
+            *lane = Some(job);
+        }
+    }
+    for offset in 0..AUTOMATIC_TURNS.len() {
+        let turn = (automatic_turn + offset) % AUTOMATIC_TURNS.len();
+        if let Some(job) = best[AUTOMATIC_TURNS[turn] as usize] {
+            return Some((job, (turn + 1) % AUTOMATIC_TURNS.len()));
+        }
+    }
+    manual.map(|job| (job, automatic_turn))
+}
+
+fn runnable(job: &Job, now: i64) -> bool {
+    job.state == State::Queued && job.next_attempt <= now && job.expires_at > now
+}
+
+fn full_file_warm(job: &Job) -> bool {
+    job.family != Family::Backfill
+        && job.ranges
+            == [Range {
+                start: 0,
+                end: job.size,
+            }]
+}
+
+fn untouched_gap(job: &Job) -> bool {
+    job.family == Family::Backfill
+        && job.state == State::Queued
+        && job.run == 0
+        && job.verified_bytes == 0
+        && job.source_bytes == 0
+        && job.cached_bytes == 0
+        && job.attempts == 0
+        && job.reason.is_none()
+        && job.range == 0
+        && job
+            .ranges
+            .first()
+            .is_some_and(|first| first.start == job.offset)
+}
+
+fn compact_pending_gaps(jobs: &mut [Job], now: i64) -> bool {
+    let mut changed = false;
+    for index in 1..jobs.len() {
+        let (older, rest) = jobs.split_at_mut(index);
+        let job = &mut rest[0];
+        if !runnable(job, now) || !untouched_gap(job) {
+            continue;
+        }
+        if let Some((target, ranges)) = older.iter_mut().find_map(|target| {
+            (runnable(target, now)
+                && target.item == job.item
+                && target.revision == job.revision
+                && target.size == job.size
+                && target.automatic_scope == job.automatic_scope
+                && target.attribution == job.attribution)
+                .then(|| merge_pending_gap(target, &job.ranges))
+                .flatten()
+                .map(|ranges| (target, ranges))
+        }) {
+            target.offset = ranges[0].start;
+            target.ranges = ranges;
+            target.expires_at = target.expires_at.max(job.expires_at);
+            job.state = State::Superseded;
+            job.reason = Some("Gap ranges consolidated into an existing job".into());
+            job.updated_at = now;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn merge_pending_gap(job: &Job, incoming: &[Range]) -> Option<Vec<Range>> {
+    if !untouched_gap(job) {
+        return None;
+    }
+    let mut combined = job.ranges.clone();
+    combined.extend_from_slice(incoming);
+    normalize(&combined, job.size).ok()
+}
+
 fn normalize(ranges: &[Range], size: u64) -> anyhow::Result<Vec<Range>> {
     ensure!(
         size > 0 && !ranges.is_empty() && ranges.len() <= MAX_RANGES,
@@ -1474,5 +1883,218 @@ mod attribution_history_tests {
         drop(queue);
         db.close().await;
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod scheduling_tests {
+    use super::*;
+
+    fn job(family: Family, priority: u8, updated_at: i64) -> Job {
+        let size = 4 * BLOCK;
+        let end = if family == Family::Backfill {
+            BLOCK
+        } else {
+            size
+        };
+        Job {
+            id: Uuid::new_v4(),
+            item: Uuid::new_v4(),
+            revision: "a".repeat(64),
+            size,
+            ranges: vec![Range { start: 0, end }],
+            priority,
+            intent: Uuid::new_v4(),
+            automatic_scope: Some("b".repeat(64)),
+            attribution: Attribution::default(),
+            family,
+            state: State::Queued,
+            created_at: updated_at,
+            updated_at,
+            expires_at: 1000,
+            next_attempt: 0,
+            attempts: 0,
+            run: 0,
+            verified_bytes: 0,
+            source_bytes: 0,
+            cached_bytes: 0,
+            reason: None,
+            range: 0,
+            offset: 0,
+        }
+    }
+
+    #[test]
+    fn automatic_rotation_prefers_playback_without_starving_gaps_or_predictions() {
+        let mut jobs = [
+            job(Family::Backfill, 100, 1),
+            job(Family::Read, 40, 2),
+            job(Family::Plex, 90, 3),
+        ];
+        let protected = HashSet::new();
+        let mut turn = 0;
+        let order: Vec<_> = (0..AUTOMATIC_TURNS.len())
+            .map(|_| {
+                let (job, next) = select_job(&jobs, 10, &protected, turn, false).unwrap();
+                turn = next;
+                job.family
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                Family::Read,
+                Family::Backfill,
+                Family::Read,
+                Family::Plex,
+                Family::Read,
+                Family::Backfill,
+                Family::Read
+            ]
+        );
+        assert_eq!(turn, 0);
+
+        jobs[1].next_attempt = 11;
+        assert_eq!(
+            select_job(&jobs, 10, &protected, 0, false).map(|(j, _)| j.family),
+            Some(Family::Backfill)
+        );
+        jobs[0].state = State::Paused;
+        assert_eq!(
+            select_job(&jobs, 10, &protected, 0, false).map(|(j, _)| j.family),
+            Some(Family::Plex)
+        );
+    }
+
+    #[test]
+    fn plex_playback_full_file_and_speculative_full_file_are_separate_lanes() {
+        let mut jobs = [
+            job(Family::Backfill, 100, 1),
+            job(Family::Plex, 30, 2),
+            job(Family::Plex, 99, 3),
+        ];
+        jobs[1].attribution.policy = Some(PolicyOrigin {
+            source: "playback".into(),
+            server: "fixture-server".into(),
+            viewer: "fixture-viewer".into(),
+            viewer_name: None,
+            source_title: None,
+            source_path: None,
+            observed_at: 1,
+        });
+        let run = |jobs: &[Job], turn| {
+            select_job(jobs, 10, &HashSet::new(), turn, false).map(|(j, _)| j.id)
+        };
+        assert_eq!(run(&jobs, 0), Some(jobs[1].id));
+        assert_eq!(run(&jobs, 1), Some(jobs[0].id));
+        assert_eq!(run(&jobs, 3), Some(jobs[2].id));
+        jobs[1].ranges[0].end = BLOCK;
+        assert_eq!(run(&jobs, 0), Some(jobs[0].id));
+    }
+
+    #[test]
+    fn manual_work_gets_the_next_turn_and_leaves_a_turn_for_automatic_work() {
+        let mut jobs = [
+            job(Family::Backfill, 100, 1),
+            job(Family::Read, 40, 2),
+            job(Family::Plex, 50, 3),
+        ];
+        jobs[2].automatic_scope = None;
+        let protected = HashSet::from([ItemId(jobs[0].item)]);
+        let run = |jobs: &[Job], turn, manual| {
+            select_job(jobs, 10, &protected, turn, manual).map(|(j, next)| (j.id, next))
+        };
+        assert_eq!(run(&jobs, 0, false), Some((jobs[2].id, 0)));
+        assert_eq!(run(&jobs, 0, true), Some((jobs[1].id, 1)));
+        assert_eq!(run(&jobs, 1, true), Some((jobs[0].id, 2)));
+        jobs[2].next_attempt = 11;
+        assert_eq!(run(&jobs, 0, false), Some((jobs[1].id, 1)));
+        jobs[2].next_attempt = 0;
+        jobs[0].state = State::Paused;
+        jobs[1].state = State::Paused;
+        assert_eq!(run(&jobs, 0, true), Some((jobs[2].id, 0)));
+    }
+
+    #[test]
+    fn gap_falls_back_when_the_matching_full_warm_can_no_longer_run() {
+        let mut jobs = [job(Family::Backfill, 100, 1), job(Family::Read, 40, 2)];
+        jobs[1].item = jobs[0].item;
+        let run = |jobs: &[Job]| select_job(jobs, 10, &HashSet::new(), 1, false).map(|(j, _)| j.id);
+        assert_eq!(run(&jobs), Some(jobs[1].id));
+        jobs[1].next_attempt = 11;
+        assert_eq!(run(&jobs), Some(jobs[0].id));
+        jobs[1].next_attempt = 0;
+        jobs[1].state = State::Paused;
+        assert_eq!(run(&jobs), Some(jobs[0].id));
+        jobs[1].state = State::Cancelled;
+        assert_eq!(run(&jobs), Some(jobs[0].id));
+        jobs[1].state = State::Queued;
+        jobs[1].revision = "c".repeat(64);
+        assert_eq!(run(&jobs), Some(jobs[0].id));
+    }
+
+    #[test]
+    fn persisted_gaps_are_compacted_without_losing_disjoint_ranges_or_progress() {
+        let mut first = job(Family::Backfill, 100, 1);
+        let mut second = job(Family::Backfill, 100, 2);
+        second.item = first.item;
+        second.ranges[0] = Range {
+            start: 2 * BLOCK,
+            end: 3 * BLOCK,
+        };
+        second.offset = 2 * BLOCK;
+        let mut started = second.clone();
+        started.id = Uuid::new_v4();
+        started.verified_bytes = BLOCK;
+        first.expires_at = 30;
+        second.expires_at = 40;
+        let mut jobs = [first, second, started];
+        assert!(compact_pending_gaps(&mut jobs, 10));
+        assert_eq!(
+            jobs[0].ranges,
+            vec![
+                Range {
+                    start: 0,
+                    end: BLOCK
+                },
+                Range {
+                    start: 2 * BLOCK,
+                    end: 3 * BLOCK
+                }
+            ]
+        );
+        assert_eq!(jobs[0].expires_at, 40);
+        assert_eq!(jobs[1].state, State::Superseded);
+        assert_eq!(jobs[2].state, State::Queued);
+        assert!(!compact_pending_gaps(&mut jobs, 10));
+    }
+
+    #[test]
+    fn coalescing_preserves_controls_progress_and_disjoint_gaps() {
+        let mut job = job(Family::Backfill, 100, 1);
+        let touching = [Range {
+            start: BLOCK,
+            end: 2 * BLOCK,
+        }];
+        let disjoint = [Range {
+            start: 2 * BLOCK,
+            end: 3 * BLOCK,
+        }];
+        assert_eq!(
+            merge_pending_gap(&job, &touching),
+            Some(vec![Range {
+                start: 0,
+                end: 2 * BLOCK
+            }])
+        );
+        assert_eq!(
+            merge_pending_gap(&job, &disjoint),
+            Some(vec![job.ranges[0].clone(), disjoint[0].clone()])
+        );
+        job.state = State::Paused;
+        assert!(merge_pending_gap(&job, &touching).is_none());
+        job.state = State::Queued;
+        job.verified_bytes = BLOCK;
+        assert!(merge_pending_gap(&job, &touching).is_none());
     }
 }

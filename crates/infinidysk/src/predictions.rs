@@ -258,6 +258,16 @@ impl Predictions {
                 return Ok(());
             }
         };
+        // Plex-verified playback keeps warming yielding even at bulk read rates. Trust
+        // it until two refreshes are missed.
+        self.queue.set_verified_playback(
+            predictions
+                .iter()
+                .filter(|p| !p.playback.is_empty())
+                .filter_map(|p| p.item.map(ItemId))
+                .collect(),
+            Duration::from_secs(u64::from(settings.prefetch.plex.refresh_seconds) * 2 + 30),
+        );
         let saved = Saved {
             version: 1,
             scope: expected.clone(),
@@ -732,7 +742,15 @@ impl Predictions {
                 })
                 .collect();
         }
-        if p.item.is_none() || p.ranges.is_empty() {
+        if p.item.is_some()
+            && self
+                .vfs
+                .native_cache()
+                .is_some_and(|cache| !cache.meets_file_minimum(p.size))
+        {
+            p.ranges.clear();
+            p.warning = Some("Source is below the cache minimum".to_owned());
+        } else if p.item.is_none() || p.ranges.is_empty() {
             p.warning =
                 Some("No exact imported source and path mapping could be resolved".to_owned());
         }
@@ -852,11 +870,11 @@ pub(crate) fn scope(settings: &Settings) -> String {
 pub(crate) fn automatic_scope(settings: &Settings) -> Option<String> {
     (settings.prefetch.enabled && settings.prefetch.plex.enabled).then(|| scope(settings))
 }
-#[utoipa::path(get,operation_id="plex_predictions",path="/api/v1/prefetch/predictions",responses((status=200,body=Snapshot)))]
+#[utoipa::path(get,operation_id="plex_predictions", tag = "library", summary = "Read Plex warming predictions",path="/api/v1/prefetch/predictions",responses((status=200,body=Snapshot)))]
 pub async fn status(State(admin): State<Arc<Admin>>) -> Json<Snapshot> {
     Json(admin.predictions.snapshot().await)
 }
-#[utoipa::path(post,operation_id="plex_predictions_refresh",path="/api/v1/prefetch/predictions",responses((status=200,body=Snapshot)))]
+#[utoipa::path(post,operation_id="plex_predictions_refresh", tag = "library", summary = "Refresh Plex warming predictions",path="/api/v1/prefetch/predictions",responses((status=200,body=Snapshot)))]
 pub async fn refresh(State(admin): State<Arc<Admin>>) -> Result<Json<Snapshot>, Fail> {
     // Spawned work belongs to the application, not to a disconnected browser request.
     let service = Arc::clone(&admin.predictions);
@@ -1227,10 +1245,28 @@ mod tests {
                 .any(|p| p.rating_key == "watched")
         );
         assert!(f.state.scoped.load(Ordering::SeqCst) > 0);
-        assert_eq!(f.queue.status().await.jobs.len(), 2);
+        let playback = snapshot
+            .predictions
+            .iter()
+            .find(|p| p.source == Source::Playback)
+            .unwrap();
+        let queued = f.queue.status().await.jobs;
+        assert_eq!(queued.len(), 2);
+        let playback_job = queued
+            .iter()
+            .find(|job| Some(job.item) == playback.item)
+            .unwrap();
+        assert_eq!(playback_job.ranges.len(), 1);
+        assert_eq!(playback_job.ranges[0].start, 0);
+        assert_eq!(playback_job.ranges[0].end, playback.size);
         let options = f.config.read().await.settings().prefetch.clone();
         assert!(f.queue.tick(&options).await.unwrap());
         assert!(f.queue.tick(&options).await.unwrap());
+        for item in &f.files {
+            let key = f.vfs.cache_key(item).await.unwrap();
+            let cache = f.vfs.native_cache().unwrap();
+            assert_eq!(cache.verify_complete(&key).await.unwrap(), Some(true));
+        }
         let before = f.server.body_commands();
         assert_eq!(before, 32);
         f.service.tick(true).await.unwrap();
