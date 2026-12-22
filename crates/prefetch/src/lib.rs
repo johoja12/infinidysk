@@ -1184,17 +1184,22 @@ impl Queue {
             return Ok(true);
         }
         let mut offset = job.offset;
-        let live_frontier = (next_turn.is_none()
-            || full_file_warm(&job) && automatic_lane(&job) == AutomaticLane::Playback)
+        let full_file = full_file_warm(&job);
+        let live_frontier = (next_turn.is_none() || full_file)
             .then(|| {
                 self.playback_positions()
                     .get(&(ItemId(job.item), job.size))
                     .copied()
             })
             .flatten();
+        let ahead_offset = if full_file {
+            lead::full_file_ahead
+        } else {
+            lead::ahead
+        };
         let serving_lead = if let Some(position) = live_frontier
             && let Ok(coverage) = cache.coverage(&key).await
-            && let Some(frontier) = lead::ahead(position, job.size, &coverage)
+            && let Some(frontier) = ahead_offset(position, job.size, &coverage)
             && can_extend_lead(&job, frontier)
         {
             offset = frontier;
@@ -1417,6 +1422,10 @@ impl Queue {
                 offset += length;
                 progressed = true;
             } else {
+                if ahead && matches!(published, Err(CacheError::WriteInProgress)) {
+                    offset += length;
+                    continue;
+                }
                 let (delay_ms, reason) = match published {
                     Err(CacheError::WriteInProgress) => {
                         (1000, "Cache block is already being written")

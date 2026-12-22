@@ -10,6 +10,10 @@ const RATE: u64 = 12_500_000;
 const MINIMUM_MS: u64 = 600_000;
 const RETAIN_MS: i64 = 120_000;
 const CHECK_MS: i64 = 5_000;
+const LOOKAHEAD: u64 = 64 * BLOCK;
+// A cold playback reader can consume the next block before a separate warming
+// reader has fetched and published it. Give warming space to finish its write.
+const PLAYBACK_RUNWAY: u64 = 4 * BLOCK;
 #[derive(Clone, Copy)]
 pub(super) struct Frontier {
     pub offset: u64,
@@ -49,7 +53,6 @@ fn short(position: Option<u64>, seen: i64, now: i64, size: u64, ranges: &[Covera
 /// Extend the cached range that serves the reader. On a cold seek, leave
 /// only the block under the read position to foreground playback.
 pub(super) fn ahead(position: u64, size: u64, coverage: &[Coverage]) -> Option<u64> {
-    const LOOKAHEAD: u64 = 64 * BLOCK;
     let limit = position.saturating_add(LOOKAHEAD).min(size);
     let next_block = (position / BLOCK).saturating_add(1).saturating_mul(BLOCK);
     let end = coverage
@@ -62,6 +65,22 @@ pub(super) fn ahead(position: u64, size: u64, coverage: &[Coverage]) -> Option<u
     // A legacy range can end inside a block. Complete that block unless it
     // contains the current read position, where foreground owns the fill.
     let start = (end / BLOCK * BLOCK).max(next_block);
+    first_missing(start, limit, size, coverage)
+}
+
+pub(super) fn full_file_ahead(position: u64, size: u64, coverage: &[Coverage]) -> Option<u64> {
+    let first = ahead(position, size, coverage)?;
+    if first.saturating_sub(position) >= 2 * BLOCK {
+        return Some(first);
+    }
+    let runway = (position / BLOCK * BLOCK).saturating_add(PLAYBACK_RUNWAY);
+    let limit = position.saturating_add(LOOKAHEAD).min(size);
+    // Only a full-file job can safely use this runway. Its ordered sweep will
+    // verify or fill the blocks between playback and the temporary window.
+    first_missing(first.max(runway), limit, size, coverage).or(Some(first))
+}
+
+fn first_missing(start: u64, limit: u64, size: u64, coverage: &[Coverage]) -> Option<u64> {
     (start..limit).step_by(BLOCK_BYTES).find(|&offset| {
         let block_end = offset.saturating_add(BLOCK).min(size);
         !coverage
@@ -194,6 +213,30 @@ mod tests {
             Some(21 * BLOCK)
         );
         assert_eq!(ahead(99 * BLOCK, size, &[]), Some(100 * BLOCK));
+    }
+
+    #[test]
+    fn full_file_runway_preserves_contiguous_coverage_and_falls_back_near_eof() {
+        let coverage = [Coverage {
+            start: 0,
+            end: 24 * BLOCK,
+        }];
+        assert_eq!(
+            full_file_ahead(16 * BLOCK, 100 * BLOCK, &coverage),
+            Some(24 * BLOCK)
+        );
+        assert_eq!(
+            full_file_ahead(23 * BLOCK, 100 * BLOCK, &coverage),
+            Some(27 * BLOCK)
+        );
+        assert_eq!(
+            full_file_ahead(30 * BLOCK, 100 * BLOCK, &coverage),
+            Some(34 * BLOCK)
+        );
+        assert_eq!(
+            full_file_ahead(98 * BLOCK, 100 * BLOCK, &coverage),
+            Some(99 * BLOCK)
+        );
     }
 
     #[test]
