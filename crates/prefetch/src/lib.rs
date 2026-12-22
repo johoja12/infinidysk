@@ -1015,19 +1015,30 @@ impl Queue {
         })
     }
 
-    fn playback_positions(&self) -> HashMap<(ItemId, u64), u64> {
+    fn playback_positions(&self) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
         let reads = self.vfs.sessions().open();
         let demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
-        let mut positions = HashMap::new();
+        let mut positions: HashMap<_, lead::PlaybackPosition> = HashMap::new();
         for read in reads {
             let position = read.pos();
             if position < read.size
                 && read.served() > 0
                 && !demand.bulk(&read.client, read.item, now)
             {
-                let earliest = positions.entry((read.item, read.size)).or_insert(position);
-                *earliest = position.min(*earliest);
+                let current = lead::PlaybackPosition {
+                    offset: position,
+                    read_ahead_bytes: read.watch().budget(),
+                };
+                let earliest = positions.entry((read.item, read.size)).or_insert(current);
+                if (current.offset, std::cmp::Reverse(current.read_ahead_bytes))
+                    < (
+                        earliest.offset,
+                        std::cmp::Reverse(earliest.read_ahead_bytes),
+                    )
+                {
+                    *earliest = current;
+                }
             }
         }
         positions
@@ -1192,14 +1203,21 @@ impl Queue {
                     .copied()
             })
             .flatten();
-        let ahead_offset = if full_file {
-            lead::full_file_ahead
-        } else {
-            lead::ahead
+        let ahead_offset = |position: lead::PlaybackPosition, coverage: &[_]| {
+            if full_file {
+                lead::full_file_ahead(
+                    position.offset,
+                    position.read_ahead_bytes,
+                    job.size,
+                    coverage,
+                )
+            } else {
+                lead::ahead(position.offset, job.size, coverage)
+            }
         };
         let serving_lead = if let Some(position) = live_frontier
             && let Ok(coverage) = cache.coverage(&key).await
-            && let Some(frontier) = ahead_offset(position, job.size, &coverage)
+            && let Some(frontier) = ahead_offset(position, &coverage)
             && can_extend_lead(&job, frontier)
         {
             offset = frontier;
@@ -1610,7 +1628,7 @@ fn select_lead_job<'a>(
     jobs: &'a [Job],
     now: i64,
     frontiers: &HashMap<ItemId, lead::Frontier>,
-    positions: &HashMap<(ItemId, u64), u64>,
+    positions: &HashMap<(ItemId, u64), lead::PlaybackPosition>,
     lead_turns: usize,
 ) -> Option<&'a Job> {
     if lead_turns >= MAX_LEAD_TURNS {
@@ -1623,7 +1641,7 @@ fn select_lead_job<'a>(
             let frontier = frontiers.get(&item)?;
             let position = positions.get(&(item, job.size))?;
             (job.size == frontier.size && can_extend_lead(job, frontier.offset))
-                .then_some((job, frontier.offset.saturating_sub(*position)))
+                .then_some((job, frontier.offset.saturating_sub(position.offset)))
         })
         .min_by_key(|(job, distance)| {
             (
@@ -2065,7 +2083,13 @@ mod scheduling_tests {
                 size: playing.size,
             },
         )]);
-        let positions = HashMap::from([((item, playing.size), BLOCK)]);
+        let positions = HashMap::from([(
+            (item, playing.size),
+            lead::PlaybackPosition {
+                offset: BLOCK,
+                read_ahead_bytes: 0,
+            },
+        )]);
         let jobs = [unrelated, playing];
         let selected =
             |turn| select_lead_job(&jobs, 10, &frontiers, &positions, turn).map(|j| j.id);

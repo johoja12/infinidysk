@@ -14,6 +14,14 @@ const LOOKAHEAD: u64 = 64 * BLOCK;
 // A cold playback reader can consume the next block before a separate warming
 // reader has fetched and published it. Give warming space to finish its write.
 const PLAYBACK_RUNWAY: u64 = 4 * BLOCK;
+const MAX_PLAYBACK_RUNWAY: u64 = LOOKAHEAD - 8 * BLOCK;
+
+#[derive(Clone, Copy)]
+pub(super) struct PlaybackPosition {
+    pub offset: u64,
+    pub read_ahead_bytes: u64,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Frontier {
     pub offset: u64,
@@ -68,12 +76,21 @@ pub(super) fn ahead(position: u64, size: u64, coverage: &[Coverage]) -> Option<u
     first_missing(start, limit, size, coverage)
 }
 
-pub(super) fn full_file_ahead(position: u64, size: u64, coverage: &[Coverage]) -> Option<u64> {
+pub(super) fn full_file_ahead(
+    position: u64,
+    read_ahead_bytes: u64,
+    size: u64,
+    coverage: &[Coverage],
+) -> Option<u64> {
     let first = ahead(position, size, coverage)?;
     if first.saturating_sub(position) >= 2 * BLOCK {
         return Some(first);
     }
-    let runway = (position / BLOCK * BLOCK).saturating_add(PLAYBACK_RUNWAY);
+    let distance = read_ahead_bytes
+        .saturating_add(BLOCK)
+        .clamp(PLAYBACK_RUNWAY, MAX_PLAYBACK_RUNWAY)
+        .next_multiple_of(BLOCK);
+    let runway = (position / BLOCK * BLOCK).saturating_add(distance);
     let limit = position.saturating_add(LOOKAHEAD).min(size);
     // Only a full-file job can safely use this runway. Its ordered sweep will
     // verify or fill the blocks between playback and the temporary window.
@@ -94,7 +111,7 @@ impl Lead {
         &mut self,
         db: &Db,
         vfs: &Vfs,
-        positions: &HashMap<(ItemId, u64), u64>,
+        positions: &HashMap<(ItemId, u64), PlaybackPosition>,
     ) -> &Snapshot {
         let now = now_ms();
         if self
@@ -143,7 +160,7 @@ impl Lead {
             }
             if let Some((size, ranges)) = coverage
                 && let Some(&position) = positions.get(&(id, size))
-                && let Some(offset) = ahead(position, size, &ranges)
+                && let Some(offset) = ahead(position.offset, size, &ranges)
             {
                 self.snapshot
                     .frontiers
@@ -222,20 +239,33 @@ mod tests {
             end: 24 * BLOCK,
         }];
         assert_eq!(
-            full_file_ahead(16 * BLOCK, 100 * BLOCK, &coverage),
+            full_file_ahead(16 * BLOCK, 0, 100 * BLOCK, &coverage),
             Some(24 * BLOCK)
         );
         assert_eq!(
-            full_file_ahead(23 * BLOCK, 100 * BLOCK, &coverage),
+            full_file_ahead(23 * BLOCK, 0, 100 * BLOCK, &coverage),
             Some(27 * BLOCK)
         );
         assert_eq!(
-            full_file_ahead(30 * BLOCK, 100 * BLOCK, &coverage),
+            full_file_ahead(30 * BLOCK, 0, 100 * BLOCK, &coverage),
             Some(34 * BLOCK)
         );
         assert_eq!(
-            full_file_ahead(98 * BLOCK, 100 * BLOCK, &coverage),
+            full_file_ahead(98 * BLOCK, 0, 100 * BLOCK, &coverage),
             Some(99 * BLOCK)
+        );
+    }
+
+    #[test]
+    fn full_file_runway_starts_beyond_held_read_ahead_when_the_cache_is_cold() {
+        let size = 200 * BLOCK;
+        assert_eq!(
+            full_file_ahead(30 * BLOCK + 1, 60_672_000, size, &[]),
+            Some(46 * BLOCK)
+        );
+        assert_eq!(
+            full_file_ahead(30 * BLOCK + 1, u64::MAX, size, &[]),
+            Some(86 * BLOCK)
         );
     }
 
