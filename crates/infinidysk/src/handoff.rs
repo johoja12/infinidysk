@@ -142,12 +142,13 @@ impl Writer {
             .iter()
             .any(|k| matches!(k, media::Kind::Audio | media::Kind::Book));
         let staged = crate::staged_replacement::is_staged_category(job.category);
-        if staged && (c.strm_dir.is_empty() || needs_mount) {
+        let staged_symlink = crate::staged_replacement::is_staged_symlink_category(job.category);
+        if staged && !staged_symlink && (c.strm_dir.is_empty() || needs_mount) {
             return Err(
                 "Staged video replacement needs a configured STRM handoff directory.".into(),
             );
         }
-        if !staged && (c.strategy == ImportStrategy::Symlinks || needs_mount) {
+        if staged_symlink || (!staged && (c.strategy == ImportStrategy::Symlinks || needs_mount)) {
             return Ok(Written {
                 storage: format!(
                     "{}/completed-symlinks/{}/{}",

@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-use infinidysk_arr::{Arr, staged};
+use infinidysk_arr::{Arr, Profile, staged};
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId, media};
 use infinidysk_db::{Db, Item, JobStatus, RegrabIntent, now_ms};
 use infinidysk_health::{Error as HealthError, StagedReplacement};
@@ -18,7 +18,10 @@ use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncReadExt as _;
 use uuid::Uuid;
 
-use crate::{admin::Admin, config::LibraryDir};
+use crate::{
+    admin::Admin,
+    config::{ImportStrategy, LibraryDir},
+};
 
 const IMPORT_WAIT_MS: i64 = 60 * 60 * 1000;
 const MAX_FILE_BYTES: u64 = 250_000_000_000;
@@ -29,6 +32,41 @@ pub(crate) fn is_staged_category(category: &str) -> bool {
         .as_bytes()
         .get(..17)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"infinidysk-stage-"))
+}
+
+const WHISPARR_SYMLINK_CATEGORY: &str = "infinidysk-stage-whisparr-";
+
+pub(crate) fn is_staged_symlink_category(category: &str) -> bool {
+    category
+        .strip_prefix(WHISPARR_SYMLINK_CATEGORY)
+        .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn prefers_symlink(profile: Profile, strategy: ImportStrategy) -> bool {
+    profile == Profile::Whisparr && strategy == ImportStrategy::Symlinks
+}
+
+fn completed_symlink_handoff(
+    mount: &str,
+    category: &str,
+    download: &str,
+    file: &str,
+) -> Option<(String, String)> {
+    let download = Path::new(download)
+        .strip_prefix(Path::new("/content").join(category))
+        .ok()?;
+    let relative = Path::new(file)
+        .strip_prefix(Path::new("/content").join(category).join(download))
+        .ok()?;
+    if !valid_relative(download) || !valid_relative(relative) {
+        return None;
+    }
+    let folder = Path::new(mount)
+        .join("completed-symlinks")
+        .join(category)
+        .join(download);
+    let path = folder.join(relative);
+    Some((folder.to_str()?.to_owned(), path.to_str()?.to_owned()))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -233,19 +271,6 @@ fn arr_path(root: &LibraryDir, local: &Path) -> Option<String> {
 async fn prepare(admin: &Admin, item: &Item, retry: Option<&RegrabIntent>) -> anyhow::Result<()> {
     let db = admin.queue.db();
     let settings = admin.config.read().await.settings().clone();
-    ensure!(
-        Path::new(&settings.imports.strm_dir).is_absolute(),
-        "Staged replacement needs an absolute STRM handoff directory shared with Arr."
-    );
-    let staging = Path::new(&settings.imports.strm_dir);
-    ensure!(
-        settings
-            .imports
-            .library_dirs
-            .iter()
-            .all(|root| !staging.starts_with(&root.path)),
-        "The STRM handoff directory must be outside the managed Arr libraries."
-    );
     let links = db
         .catalogue_links(
             None,
@@ -304,7 +329,29 @@ async fn prepare(admin: &Admin, item: &Item, retry: Option<&RegrabIntent>) -> an
     let source = item
         .meta_blob
         .context("The damaged file has no readable metadata.")?;
-    let category = format!("infinidysk-stage-{}", Uuid::new_v4().simple());
+    let prefix = if prefers_symlink(arr.profile, settings.imports.strategy) {
+        ensure!(
+            Path::new(admin.live.mount_dir()).is_absolute(),
+            "Staged symlink replacement needs an absolute mount shared with Arr."
+        );
+        WHISPARR_SYMLINK_CATEGORY
+    } else {
+        ensure!(
+            Path::new(&settings.imports.strm_dir).is_absolute(),
+            "Staged replacement needs an absolute STRM handoff directory shared with Arr."
+        );
+        let staging = Path::new(&settings.imports.strm_dir);
+        ensure!(
+            settings
+                .imports
+                .library_dirs
+                .iter()
+                .all(|root| !staging.starts_with(&root.path)),
+            "The STRM handoff directory must be outside the managed Arr libraries."
+        );
+        "infinidysk-stage-"
+    };
+    let category = format!("{prefix}{}", Uuid::new_v4().simple());
     let (_, status) = db
         .health(item.id)
         .await?
@@ -603,25 +650,38 @@ async fn import_candidate(
         .size
         .filter(|n| *n > 0 && *n <= MAX_FILE_BYTES)
         .context("The staged file is outside the verification size limit.")?;
-    let folder = history
-        .storage
-        .context("The staged job has no Arr-visible handoff.")?;
-    let handoffs = db.job_handoffs(job, candidate.id).await?;
-    let [handoff] = handoffs.as_slice() else {
-        anyhow::bail!("The staged file has no unique STRM handoff.");
+    let strategy = admin.config.read().await.settings().imports.strategy;
+    // The completed mount also mirrors older staged downloads that had a STRM handoff.
+    let (folder, path) = if is_staged_symlink_category(&progress.category)
+        || prefers_symlink(arr.profile, strategy)
+    {
+        completed_symlink_handoff(
+            admin.live.mount_dir(),
+            &progress.category,
+            &dir.path,
+            &candidate.path,
+        )
+        .context("The staged file is outside its completed symlink folder.")?
+    } else {
+        let folder = history
+            .storage
+            .context("The staged job has no Arr-visible handoff.")?;
+        let handoffs = db.job_handoffs(job, candidate.id).await?;
+        let [handoff] = handoffs.as_slice() else {
+            anyhow::bail!("The staged file has no unique STRM handoff.");
+        };
+        let path = Path::new(&handoff.path);
+        ensure!(
+            handoff.size.is_none()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
+                && path.strip_prefix(&folder).is_ok_and(valid_relative),
+            "The staged handoff is outside the verified download folder."
+        );
+        (folder, handoff.path.clone())
     };
-    let path = handoff.path.as_str();
-    ensure!(
-        handoff.size.is_none()
-            && Path::new(path)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("strm"))
-            && Path::new(path)
-                .strip_prefix(&folder)
-                .is_ok_and(valid_relative),
-        "The staged handoff is outside the verified download folder."
-    );
-    check_handoff(admin, candidate.id, &folder, path).await?;
+    check_handoff(admin, candidate.id, &folder, &path).await?;
     let revision = admin.vfs.cache_key(&candidate).await?.revision().to_owned();
     if let Phase::Verified {
         item,
@@ -657,7 +717,7 @@ async fn import_candidate(
         return Ok(None);
     };
     check_target(admin, http, arr, progress, source_id).await?;
-    let plan = staged::import_preview(http, arr, &progress.target, &folder, path)
+    let plan = staged::import_preview(http, arr, &progress.target, &folder, &path)
         .await
         .map_err(|_| anyhow::anyhow!("Arr could not inspect the staged handoff."))?
         .context("Arr did not approve the exact staged file for this media.")?;
@@ -671,7 +731,7 @@ async fn import_candidate(
         "The staged file changed after verification."
     );
 
-    check_handoff(admin, candidate.id, &folder, path).await?;
+    check_handoff(admin, candidate.id, &folder, &path).await?;
     let backup = backup_original(admin, progress, original.id, job).await?;
     check_target(admin, http, arr, progress, source_id).await?;
     let mut intent = Progress {
@@ -959,6 +1019,34 @@ mod tests {
                 .to_string(),
             "More than one Arr file matches the managed pointers."
         );
+    }
+
+    #[test]
+    fn whisparr_reuses_a_completed_symlink_for_an_existing_staged_job() {
+        let category = "infinidysk-stage-00000000000000000000000000000001";
+        let download = format!("/content/{category}/fixture");
+        let file = format!("{download}/nested/video.mkv");
+        let folder = format!("/mount/completed-symlinks/{category}/fixture");
+        assert_eq!(
+            completed_symlink_handoff("/mount", category, &download, &file),
+            Some((folder.clone(), format!("{folder}/nested/video.mkv")))
+        );
+        assert!(completed_symlink_handoff("/mount", "other", &download, &file).is_none());
+        assert!(
+            completed_symlink_handoff(
+                "/mount",
+                category,
+                &download,
+                &format!("{download}/../other.mkv")
+            )
+            .is_none()
+        );
+        assert!(is_staged_symlink_category(
+            "infinidysk-stage-whisparr-00000000000000000000000000000001"
+        ));
+        assert!(!is_staged_symlink_category(category));
+        assert!(prefers_symlink(Profile::Whisparr, ImportStrategy::Symlinks));
+        assert!(!prefers_symlink(Profile::Sonarr, ImportStrategy::Symlinks));
     }
 
     #[test]
