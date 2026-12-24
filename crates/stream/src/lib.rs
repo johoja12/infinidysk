@@ -53,9 +53,11 @@ const LAZY_CACHE_BYTES: u64 = 2_000_000;
 /// Open-ended read-ahead caps per-connection pipeline depth while delivered bytes are
 /// below this threshold, then restores full `pipeline_depth` for steady-state throughput.
 const PIPELINE_RAMP_BYTES: u64 = 12_000_000;
-/// Prioritize the first native cache block before admitting the full tail.
-const WARM_START_BYTES: u64 = 4 * 1024 * 1024;
-const WARM_START_ARTICLES: usize = 32;
+/// Shared warming starts with this many articles, or this many bytes of larger ones, and
+/// adds one for each article delivered. A full window at once shares the link between
+/// blocks the reader needs now and blocks it needs much later, so none arrive in time.
+const WARM_START_ARTICLES: usize = 64;
+const WARM_START_BYTES: u64 = 48_000_000;
 /// Cap on initial segment bytes queued for `>= RAMP_SEGMENT_BYTES` articles before
 /// sequential reading ramps up.
 const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -1013,16 +1015,12 @@ impl SegmentReader {
     /// bounded while sequential playback reaches full `prefetch` by 24 MB delivered.
     fn ahead(&self) -> usize {
         if self.background == Workload::Warm {
-            // Start the first publishable bytes before a large tail can
-            // compete for sockets. Expand on progress, including after seeks.
+            // Expand on progress, including after seeks.
             return self.shared_warm_window.map_or_else(
                 || self.client.warming_window(self.warm_floor),
                 |window| {
-                    if self.consumed_bytes < WARM_START_BYTES {
-                        window.min(WARM_START_ARTICLES)
-                    } else {
-                        window
-                    }
+                    let step = self.layout.segments.first().map_or(1, |s| s.size.max(1));
+                    window.min(warm_ramp(step, self.consumed_bytes))
                 },
             );
         }
@@ -2126,6 +2124,15 @@ fn diverged(partial: Option<&Partial>, fetched: &Fetched) -> bool {
     !fetched.2 && partial.is_some_and(|partial| !partial.served_from(&fetched.0))
 }
 
+/// Articles of `step` bytes a shared warming reader may have in flight after `delivered`
+/// bytes, before its admitted window applies.
+fn warm_ramp(step: u64, delivered: u64) -> usize {
+    let start = usize::try_from(WARM_START_BYTES / step).map_or(WARM_START_ARTICLES, |articles| {
+        articles.clamp(1, WARM_START_ARTICLES)
+    });
+    start.saturating_add(usize::try_from(delivered / step).unwrap_or(usize::MAX))
+}
+
 /// Segment index as recorded in traces.
 fn segment_id(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
@@ -2583,6 +2590,23 @@ fn resized(data: &[u8], size: usize) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warming_starts_small_and_grows_with_delivery() {
+        assert_eq!(warm_ramp(700_000, 0), 64);
+        assert_eq!(warm_ramp(700_000, 7_000_000), 74);
+        assert_eq!(
+            warm_ramp(100_000, 0),
+            64,
+            "small articles need no more sockets"
+        );
+        assert_eq!(
+            warm_ramp(4_000_000, 0),
+            12,
+            "large ones are bounded by bytes"
+        );
+        assert_eq!(warm_ramp(100_000_000, 0), 1);
+    }
 
     #[tokio::test]
     async fn pin_completion_supersedes_queued_filler_and_late_gap_reports() {

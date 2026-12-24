@@ -4691,22 +4691,26 @@ async fn shared_warming_recovers_a_stalled_head_when_later_articles_arrive() {
 }
 
 #[tokio::test]
-async fn shared_warming_expands_after_the_first_block() {
-    let corpus = Corpus::generate(1025, 80, 128 * 1024);
+async fn shared_warming_grows_with_delivery_instead_of_jumping_to_its_window() {
+    let corpus = Corpus::generate(1025, 240, 128 * 1024);
     let server = LoopbackServer::start(corpus.articles.clone())
         .await
         .unwrap();
     let (client, layout) = setup(&corpus, &server);
-    let trace = Arc::new(Trace::new(4096));
-    let mut reader = SegmentReader::new(client, layout, 64)
+    let trace = Arc::new(Trace::new(8192));
+    let mut reader = SegmentReader::new(client, layout, 200)
         .with_trace(Arc::clone(&trace))
-        .with_warming_window(64);
+        .with_warming_window(200);
     reader.read_exact(&mut [0]).await.unwrap();
-    assert!(last_queued(&trace) <= 32);
+    assert!(last_queued(&trace) <= 64);
+    // The first native cache block is 32 articles, which admit 32 more.
     let mut data = vec![0; 4 * 1024 * 1024];
     reader.read_exact(&mut data).await.unwrap();
     assert_eq!(data, corpus.data[1..=data.len()]);
-    assert_eq!(last_queued(&trace), 79);
+    let after_block = last_queued(&trace);
+    assert!((100..=130).contains(&after_block), "{after_block}");
+    reader.read_exact(&mut data).await.unwrap();
+    assert!((160..=194).contains(&last_queued(&trace)));
 }
 
 #[tokio::test]
