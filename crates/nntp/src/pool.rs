@@ -104,7 +104,10 @@ pub struct Pool {
     busy: Arc<AtomicUsize>,
     /// Playback requests connecting or holding a ticket.
     stream_busy: Arc<AtomicUsize>,
+    /// Warming requests holding a ticket.
     warming: Arc<AtomicUsize>,
+    /// Warming requests sent to this pool, from routing until their ticket drops.
+    warming_routed: Arc<AtomicUsize>,
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
     /// Cancelled by [`retire`](Self::retire): connects still on their way to the
@@ -1205,6 +1208,7 @@ struct Ticket {
     _held: Option<Held>,
     _stream_busy: Option<Load>,
     _warming: Option<Load>,
+    _warming_routed: Option<Load>,
     _shared_download: Option<Permit>,
     _download: Permit,
     _load: Load,
@@ -1468,6 +1472,7 @@ impl Pool {
             busy: Arc::default(),
             stream_busy: Arc::default(),
             warming: Arc::default(),
+            warming_routed: Arc::default(),
             state: Arc::default(),
             changed: Arc::default(),
             retired,
@@ -1499,6 +1504,7 @@ impl Pool {
             busy: Arc::default(),
             stream_busy: Arc::default(),
             warming: Arc::default(),
+            warming_routed: Arc::default(),
             state: Arc::default(),
             changed: Arc::default(),
             retired,
@@ -2111,6 +2117,7 @@ impl Pool {
             _held: Held::count(Some(probe), tag.provider, &download, shared.as_ref()),
             _stream_busy: Some(Load::acquire(&self.stream_busy)),
             _warming: None,
+            _warming_routed: None,
             _shared_download: shared,
             _download: download,
             _load: Load::watched(&worker.load, &self.changed),
@@ -2228,16 +2235,22 @@ impl Pool {
         self.busy.load(Ordering::Relaxed)
     }
 
-    /// Playback requests connecting, queued, or in flight on this pool.
+    /// Warming requests per mille of the connections background work may use, those still
+    /// waiting for a permit or a socket included. Over 1000 they pipeline. Counted per
+    /// connection, because a deeper pipeline adds queueing and not bandwidth.
     pub(crate) fn warming_load(&self) -> usize {
-        let pending = self.lock().connecting;
-        self.warming_count().saturating_add(pending)
+        let connections = self.admission.background_total_permits() / self.config.pipeline_depth;
+        self.warming_routed
+            .load(Ordering::Relaxed)
+            .saturating_mul(1000)
+            / connections.max(1)
     }
 
     pub(crate) fn warming_count(&self) -> usize {
         self.warming.load(Ordering::Relaxed)
     }
 
+    /// Playback requests connecting, queued, or in flight on this pool.
     pub(crate) fn stream_busy(&self) -> usize {
         self.stream_busy.load(Ordering::Relaxed)
     }
@@ -2352,6 +2365,9 @@ impl Pool {
         let mut attempt = None;
         let mut stall_attempt: Option<StallAttempt> = None;
         loop {
+            // Counted before the first wait, so a burst sees its own requests and spreads.
+            let warming_routed =
+                (tag.workload == Workload::Warm).then(|| Load::acquire(&self.warming_routed));
             // Reserved before admission, so a spent run takes no permit or connection.
             let mut charge = None;
             if let Some(run) = &tag.run {
@@ -2587,6 +2603,7 @@ impl Pool {
                 _held: held,
                 _stream_busy: stream_busy,
                 _warming: (tag.workload == Workload::Warm).then(|| Load::acquire(&self.warming)),
+                _warming_routed: warming_routed,
                 _shared_download: shared_download,
                 _download: download,
                 _load: load,
@@ -3889,6 +3906,7 @@ impl Pool {
             _held: None,
             _stream_busy: None,
             _warming: None,
+            _warming_routed: None,
             _shared_download: shared_download,
             _download: download,
             _load: Load::watched(&member.load, &self.changed),

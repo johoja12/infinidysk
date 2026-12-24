@@ -310,11 +310,11 @@ impl Entry {
                 let fallback = if saturated { pool.busy_permille() } else { 0 };
                 (saturated, pool.stream_busy_permille(), fallback)
             }
-            Workload::Warm => {
-                let capacity = pool.max_connections() * pool.pipeline_depth();
-                let load = pool.warming_load().saturating_mul(1000) / capacity.max(1);
-                (!pool.background_ready(size), load, pool.busy_permille())
-            }
+            Workload::Warm => (
+                !pool.background_ready(size),
+                pool.warming_load(),
+                pool.busy_permille(),
+            ),
             Workload::Queue | Workload::Health => {
                 (!pool.background_ready(size), pool.busy_permille(), 0)
             }
@@ -2642,6 +2642,50 @@ mod tests {
         }
         while let Some(result) = requests.join_next().await {
             assert_eq!(result.unwrap().unwrap().data.len(), 1024);
+        }
+    }
+
+    /// A cold burst dials every pool at once. The requests still waiting for a socket
+    /// must count too, and a deeper pipeline is not a wider pool.
+    #[tokio::test]
+    async fn a_cold_warming_burst_spreads_by_connections_not_pipeline_depth() {
+        let corpus = Corpus::generate(1025, 10, 1024);
+        let (deep, deep_gates) = LoopbackServer::start_gated_many(corpus.articles.clone(), 10)
+            .await
+            .unwrap();
+        let (wide, wide_gates) = LoopbackServer::start_gated_many(corpus.articles.clone(), 10)
+            .await
+            .unwrap();
+        let downloads = Downloads::new(64);
+        let client = Arc::new(Client::new([
+            provider_with_capacity(&deep, &downloads, 4, 8),
+            provider_with_capacity(&wide, &downloads, 8, 4),
+        ]));
+        // Each pool keeps one connection for playback, which leaves three and seven.
+        assert_eq!(client.shared_warming_window(128), 10);
+        let mut requests = tokio::task::JoinSet::new();
+        for article in &corpus.articles {
+            let client = client.clone();
+            let id = article.message_id.clone();
+            requests.spawn(async move { client.body(&id, Workload::Warm, None).await });
+        }
+        // A request behind a held reply never arrives, so a bad split shows in the counts.
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while deep.body_commands() + wide.body_commands() < 10 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert_eq!((deep.body_commands(), wide.body_commands()), (3, 7));
+        for gate in deep_gates.iter().chain(&wide_gates) {
+            gate.release();
+        }
+        while let Some(result) = requests.join_next().await {
+            result.unwrap().unwrap();
+        }
+        // A finished burst leaves nothing behind to skew the next one.
+        for entry in client.snapshot().iter() {
+            assert_eq!(entry.provider.pool.warming_load(), 0);
         }
     }
 
