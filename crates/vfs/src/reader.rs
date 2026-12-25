@@ -4,6 +4,7 @@ use std::io::{self, Cursor, SeekFrom};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::task::{Context, Poll, ready};
 
 use bytes::Bytes;
@@ -18,6 +19,14 @@ use infinidysk_stream::{
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
 use crate::Error;
+
+/// A warming window that shares providers with playback.
+pub struct SharedWarming {
+    /// Most articles in flight, chosen from the spare provider capacity.
+    pub articles: usize,
+    /// While set, the reader finishes the articles it has asked for and asks for no more.
+    pub hold: Arc<AtomicBool>,
+}
 
 /// [`AsyncRead`] + [`AsyncSeek`] over one file of the tree.
 pub enum Reader {
@@ -308,9 +317,11 @@ impl Reader {
     }
 
     /// Strict bounded adaptive window, using the provider warming class.
-    pub(crate) fn into_warming(self, floor: usize, shared_window: Option<usize>) -> Self {
-        let warm = |reader: SegmentReader| match shared_window {
-            Some(ceiling) => reader.with_warming_window(ceiling),
+    pub(crate) fn into_warming(self, floor: usize, shared: Option<SharedWarming>) -> Self {
+        let warm = |reader: SegmentReader| match shared {
+            Some(SharedWarming { articles, hold }) => {
+                reader.with_warming_window(articles).with_warming_hold(hold)
+            }
             None => reader.with_warming_floor(floor),
         };
         match self {

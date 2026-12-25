@@ -665,6 +665,13 @@ impl Cache {
         lock
     }
     pub async fn get(&self, lease: &Lease, block: u64) -> Option<Bytes> {
+        self.find(lease, block, 1).await
+    }
+    /// [`Self::get`] for a block the caller already missed, so it counts no second miss.
+    pub async fn recheck(&self, lease: &Lease, block: u64) -> Option<Bytes> {
+        self.find(lease, block, 0).await
+    }
+    async fn find(&self, lease: &Lease, block: u64, misses: u64) -> Option<Bytes> {
         let lookup = async {
             if let Some(data) = self.read(lease, block).await? {
                 return Ok(Some(data));
@@ -693,7 +700,7 @@ impl Cache {
                 Some(data)
             }
             Ok(None) => {
-                self.misses.fetch_add(1, Ordering::Relaxed);
+                self.misses.fetch_add(misses, Ordering::Relaxed);
                 None
             }
             Err(error) => {

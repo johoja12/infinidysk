@@ -842,7 +842,14 @@ async fn only_video(db: &Db, dir: &Item) -> anyhow::Result<Item> {
 async fn verify(admin: &Admin, item: &Item, size: u64) -> anyhow::Result<()> {
     let mut reader = admin
         .vfs
-        .open_warming(item, 1, Some(1))
+        .open_warming(
+            item,
+            1,
+            Some(infinidysk_vfs::SharedWarming {
+                articles: 1,
+                hold: Arc::default(),
+            }),
+        )
         .await
         .map_err(|_| anyhow::anyhow!("The staged video could not be opened."))?
         .take(size + 1);

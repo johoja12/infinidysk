@@ -556,6 +556,8 @@ pub struct SegmentReader {
     background: Workload,
     warm_floor: usize,
     shared_warm_window: Option<usize>,
+    /// While set, a shared warming reader asks for no more than its head.
+    warm_hold: Option<Arc<AtomicBool>>,
     /// Whether segments wait for decoding to finish and any posted CRC to validate before
     /// any bytes are served.
     delivery: ArticleDelivery,
@@ -633,6 +635,7 @@ impl SegmentReader {
             background: Workload::Health,
             warm_floor: 2,
             shared_warm_window: None,
+            warm_hold: None,
             delivery: ArticleDelivery::Streamed,
             budget: None,
             cache: None,
@@ -712,6 +715,14 @@ impl SegmentReader {
         let mut reader = self.with_warming_floor(1);
         reader.shared_warm_window = Some(if ceiling == 0 { 1 } else { ceiling });
         reader
+    }
+
+    /// While `hold` is set, a shared warming reader finishes the articles it has asked for
+    /// and asks for no more than the one its caller waits for.
+    #[must_use]
+    pub fn with_warming_hold(mut self, hold: Arc<AtomicBool>) -> Self {
+        self.warm_hold = Some(hold);
+        self
     }
 
     /// Waits for each article to finish decoding and validate any posted CRC before
@@ -1019,6 +1030,13 @@ impl SegmentReader {
             return self.shared_warm_window.map_or_else(
                 || self.client.warming_window(self.warm_floor),
                 |window| {
+                    if self
+                        .warm_hold
+                        .as_ref()
+                        .is_some_and(|hold| hold.load(Ordering::Relaxed))
+                    {
+                        return 1;
+                    }
                     let step = self.layout.segments.first().map_or(1, |s| s.size.max(1));
                     window.min(warm_ramp(step, self.consumed_bytes))
                 },

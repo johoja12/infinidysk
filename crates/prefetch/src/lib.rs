@@ -22,7 +22,7 @@ use bytes::Bytes;
 use infinidysk_core::ItemId;
 use infinidysk_db::{Db, Recheck, now_ms};
 use infinidysk_native_cache::{BLOCK, Cache, Coverage, Error as CacheError, Key};
-use infinidysk_vfs::Vfs;
+use infinidysk_vfs::{SharedWarming, Vfs};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 use tokio::sync::{Mutex, Notify};
@@ -332,9 +332,19 @@ impl WarmingMode {
     }
 }
 
+/// What playback asks of warming right now.
+struct Pressure {
+    playback: bool,
+    reopening: bool,
+    /// Longest relevant wait of a reader on the file this turn leads.
+    lead_wait: Option<Duration>,
+    /// Longest wait of any other reader.
+    other_wait: Option<Duration>,
+}
+
 // A brief wait can be a local cache read. Pinning the whole next turn to
 // two articles can drain the very lead that keeps this reader off the wire.
-// New turns still hold at 250 ms. An admitted turn may finish through
+// New turns still hold at 250 ms. An admitted turn may ask for more through
 // a slower read only while the blocking lane and provider reserve are free.
 // Otherwise a provider slower than 250 ms can lose every attempted block.
 fn relevant_wait(
@@ -1022,13 +1032,14 @@ impl Queue {
         full_file_lead: Option<ItemId>,
         in_flight: bool,
     ) -> WarmingMode {
-        let (playback_demand, reopening, waiting) =
-            self.playback_pressure(full_file_lead, in_flight);
-        let mode =
-            WarmingMode::for_playback(playback_demand || reopening, waiting, ceiling, |ceiling| {
-                self.vfs.shared_warming_window(ceiling)
-            });
-        if !playback_demand && mode == WarmingMode::Held {
+        let pressure = self.playback_pressure(full_file_lead, in_flight);
+        let mode = WarmingMode::for_playback(
+            pressure.playback || pressure.reopening,
+            pressure.lead_wait.max(pressure.other_wait),
+            ceiling,
+            |ceiling| self.vfs.shared_warming_window(ceiling),
+        );
+        if !pressure.playback && mode == WarmingMode::Held {
             // With no open playback, cache-only work can still verify blocks
             // even if there are no usable providers for a shared window.
             WarmingMode::Idle
@@ -1037,11 +1048,7 @@ impl Queue {
         }
     }
 
-    fn playback_pressure(
-        &self,
-        full_file_lead: Option<ItemId>,
-        in_flight: bool,
-    ) -> (bool, bool, Option<Duration>) {
+    fn playback_pressure(&self, full_file_lead: Option<ItemId>, in_flight: bool) -> Pressure {
         let now = Instant::now();
         let open = self.vfs.sessions().open();
         let any_open = !open.is_empty();
@@ -1070,19 +1077,29 @@ impl Queue {
             (kept, reopening)
         };
         let only_bulk = any_open && sessions.is_empty();
-        let waiting = sessions
-            .iter()
-            .filter_map(|session| {
-                let wait = session.waiting()?;
-                relevant_wait(wait, full_file_lead == Some(session.item), || {
-                    in_flight
-                        && self.vfs.shared_warming_window(SHARED_WARM_ARTICLES)
-                            == SHARED_WARM_ARTICLES
-                })
-            })
-            .max();
-        let playback_demand = !sessions.is_empty() || (!only_bulk && self.vfs.foreground_pending());
-        (playback_demand, reopening, waiting)
+        let (mut lead_wait, mut other_wait) = (None, None);
+        for session in &sessions {
+            let Some(wait) = session.waiting() else {
+                continue;
+            };
+            let same_file = full_file_lead == Some(session.item);
+            let wait = relevant_wait(wait, same_file, || {
+                in_flight
+                    && self.vfs.shared_warming_window(SHARED_WARM_ARTICLES) == SHARED_WARM_ARTICLES
+            });
+            let longest = if same_file {
+                &mut lead_wait
+            } else {
+                &mut other_wait
+            };
+            *longest = wait.max(*longest);
+        }
+        Pressure {
+            playback: !sessions.is_empty() || (!only_bulk && self.vfs.foreground_pending()),
+            reopening,
+            lead_wait,
+            other_wait,
+        }
     }
 
     /// Read enough to be a reader between two ranges, not a probe or a finished file.
@@ -1158,13 +1175,23 @@ impl Queue {
         positions
     }
 
-    fn warming_interrupted(&self, started: WarmingMode, lead: Option<ItemId>) -> bool {
-        let (playback_demand, _, waiting) = self.playback_pressure(lead, true);
+    /// Whether the active turn must end. `hold` tells its reader to stop asking for more
+    /// while playback waits on the file this turn leads.
+    fn warming_interrupted(
+        &self,
+        started: WarmingMode,
+        lead: Option<ItemId>,
+        hold: &AtomicBool,
+    ) -> bool {
+        let pressure = self.playback_pressure(lead, true);
+        let held = |wait: Option<Duration>| wait.is_some_and(|wait| wait >= HOLD_WARMING_AFTER);
+        // The articles in flight are the next ones this reader needs, and dropping them
+        // frees nothing: providers send every requested reply before a new turn may start.
+        hold.store(held(pressure.lead_wait), Ordering::Relaxed);
         // A transient permit waiter can close admission for the next window
         // without discarding a block already in flight. The provider still
         // gives waiting foreground requests priority over warming.
-        waiting.is_some_and(|wait| wait >= HOLD_WARMING_AFTER)
-            || (playback_demand && started == WarmingMode::Idle)
+        held(pressure.other_wait) || (pressure.playback && started == WarmingMode::Idle)
     }
     /// One block at most. The caller owns process cancellation and current settings.
     pub async fn tick(&self, settings: &Settings) -> anyhow::Result<bool> {
@@ -1367,7 +1394,8 @@ impl Queue {
             drop(current);
             return Ok(false);
         }
-        if self.warming_interrupted(mode, None) {
+        let hold = Arc::new(AtomicBool::new(false));
+        if self.warming_interrupted(mode, None, &hold) {
             return Ok(false);
         }
         let mode = if serving_lead && matches!(mode, WarmingMode::Shared(_)) {
@@ -1415,7 +1443,10 @@ impl Queue {
             .open_warming(
                 &source,
                 usize::from(settings.connections_per_job),
-                shared_window,
+                shared_window.map(|articles| SharedWarming {
+                    articles,
+                    hold: Arc::clone(&hold),
+                }),
             )
             .await?;
         reader.set_end(end);
@@ -1480,7 +1511,7 @@ impl Queue {
                     }
                 }
             }
-            if offset >= end || self.warming_interrupted(mode, active_lead) {
+            if offset >= end || self.warming_interrupted(mode, active_lead, &hold) {
                 break Stop::Yield;
             }
             let length = BLOCK.min(end - offset);
@@ -1512,7 +1543,7 @@ impl Queue {
             let interrupted = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    if self.warming_interrupted(mode, active_lead)
+                    if self.warming_interrupted(mode, active_lead, &hold)
                         || !runs(&*self.ledger.lock().await, job.id)
                     {
                         break;
@@ -2932,7 +2963,7 @@ mod bulk_cursor_tests {
             "no playback priority"
         );
         assert!(
-            !queue.playback_pressure(None, false).0,
+            !queue.playback_pressure(None, false).playback,
             "warming need not yield"
         );
         assert_eq!(
