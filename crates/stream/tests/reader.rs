@@ -4714,6 +4714,32 @@ async fn shared_warming_grows_with_delivery_instead_of_jumping_to_its_window() {
 }
 
 #[tokio::test]
+async fn held_shared_warming_finishes_what_it_asked_for_and_asks_for_no_more() {
+    let corpus = Corpus::generate(1025, 240, 128 * 1024);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let trace = Arc::new(Trace::new(8192));
+    let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut reader = SegmentReader::new(client, layout, 200)
+        .with_trace(Arc::clone(&trace))
+        .with_warming_window(200)
+        .with_warming_hold(Arc::clone(&hold));
+    reader.read_exact(&mut [0]).await.unwrap();
+    let asked = last_queued(&trace);
+    hold.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut held = vec![0; 4 * 1024 * 1024];
+    reader.read_exact(&mut held).await.unwrap();
+    assert_eq!(held, corpus.data[1..=held.len()]);
+    assert_eq!(last_queued(&trace), asked);
+
+    hold.store(false, std::sync::atomic::Ordering::Relaxed);
+    reader.read_exact(&mut held).await.unwrap();
+    assert!(last_queued(&trace) > asked);
+}
+
+#[tokio::test]
 async fn shared_warming_does_not_duplicate_a_uniformly_slow_window() {
     let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
     let (server, gates) = LoopbackServer::start_gated_many(corpus.articles.clone(), 2)

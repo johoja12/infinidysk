@@ -8,6 +8,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use bytes::Bytes;
 use infinidysk_native_cache::{BLOCK, BLOCK_BYTES, Cache, Key, Lease};
@@ -17,6 +18,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 
 use crate::Reader;
+
+/// How often a block read from the source is looked up again. Warming may publish it first.
+const RECHECK: Duration = Duration::from_millis(250);
 
 type Lookup = Pin<Box<dyn Future<Output = Option<Bytes>> + Send>>;
 type Admission = Pin<Box<dyn Future<Output = Option<OwnedSemaphorePermit>> + Send>>;
@@ -39,6 +43,10 @@ pub struct NativeReader {
     lookup: Option<Lookup>,
     checked: Option<u64>,
     hit: Option<Bytes>,
+    /// The next lookup of a missed block, while the source delivers it.
+    recheck: Option<Lookup>,
+    /// Off once a cached copy of this block differs from the bytes already served.
+    rechecking: bool,
     fill: Option<Fill>,
     admission: Option<Admission>,
     attempted_fill: Option<u64>,
@@ -72,6 +80,8 @@ impl NativeReader {
             lookup: None,
             checked: None,
             hit: None,
+            recheck: None,
+            rechecking: true,
             fill: None,
             admission: None,
             attempted_fill: None,
@@ -114,6 +124,49 @@ impl NativeReader {
         });
         Poll::Ready(())
     }
+    /// Looks a missed block up again while the source delivers it. A slow article would
+    /// otherwise hold the reader on the wire for a block another reader has published.
+    fn poll_recheck(&mut self, cx: &mut Context<'_>, block: u64, within: usize) {
+        // Bytes of this block already served came from the source. The cache may continue
+        // them only when they are known to be the same copy.
+        let known = within == 0
+            || self
+                .fill
+                .as_ref()
+                .is_some_and(|f| f.start == block * BLOCK && f.bytes.len() == within);
+        if !self.rechecking || !known {
+            return;
+        }
+        loop {
+            let recheck = self.recheck.get_or_insert_with(|| {
+                let (cache, lease) = (Arc::clone(&self.cache), Arc::clone(&self.lease));
+                Box::pin(async move {
+                    tokio::time::sleep(RECHECK).await;
+                    cache.recheck(&lease, block).await
+                })
+            });
+            let Poll::Ready(found) = recheck.as_mut().poll(cx) else {
+                return;
+            };
+            self.recheck = None;
+            let Some(data) = found else {
+                continue;
+            };
+            if within == 0
+                || self
+                    .fill
+                    .as_ref()
+                    .is_some_and(|fill| data.starts_with(&fill.bytes))
+            {
+                self.hit = Some(data);
+                self.fill = None;
+                self.admission = None;
+            } else {
+                self.rechecking = false;
+            }
+            return;
+        }
+    }
     fn read(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         if self.pos >= self.end || buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
@@ -128,8 +181,13 @@ impl NativeReader {
             self.hit = ready!(lookup.as_mut().poll(cx));
             self.lookup = None;
             self.checked = Some(block);
+            self.recheck = None;
+            self.rechecking = true;
         }
         let within = (self.pos % BLOCK) as usize;
+        if self.hit.is_none() {
+            self.poll_recheck(cx, block, within);
+        }
         let remaining = usize::try_from(self.end - self.pos).unwrap_or(usize::MAX);
         if let Some(data) = &self.hit {
             let n = (data.len() - within).min(buf.remaining()).min(remaining);
@@ -241,6 +299,7 @@ impl AsyncSeek for NativeReader {
         this.lookup = None;
         this.checked = None;
         this.hit = None;
+        this.recheck = None;
         this.fill = None;
         this.admission = None;
         this.attempted_fill = None;

@@ -41,7 +41,7 @@ use uuid::Uuid;
 pub use fence::{
     ArmedWrites, Publication, ReadFence, ReadLease, ReadVersion, RetiredWrites, WriteLease, Writers,
 };
-pub use reader::{PartsReader, PinLayout, Reader};
+pub use reader::{PartsReader, PinLayout, Reader, SharedWarming};
 pub use session::{
     Delivery, FuseOp, FuseOps, Handle, OpInFlight, Origin, PendingOp, PendingRead, Playback,
     ReadStage, RepairGuard, Request, Session, Sessions, Tracing,
@@ -1436,7 +1436,7 @@ impl Vfs {
         &self,
         item: &Item,
         floor: usize,
-        shared_window: Option<usize>,
+        shared: Option<SharedWarming>,
     ) -> Result<Reader, Error> {
         let Opening {
             meta,
@@ -1464,7 +1464,7 @@ impl Vfs {
             None,
             report.as_ref(),
         )?
-        .into_warming(floor, shared_window);
+        .into_warming(floor, shared);
         Ok(revision::RevisionReader::wrap(
             reader,
             meta,
