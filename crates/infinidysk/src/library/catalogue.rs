@@ -334,8 +334,9 @@ impl Library {
         if matches!(step, scan::Step::Pending) {
             return Ok(());
         }
-        let _writing = self.parts.db.write_permit().await;
+        let writing = self.parts.db.write_permit().await;
         let config = self.parts.config.read().await;
+        let mut published = false;
         let current_known = self.catalogue_known(config.settings()).await;
         if scope(root, config.settings(), &current_known)? != expected {
             self.parts
@@ -350,8 +351,13 @@ impl Library {
                 .await?
         {
             tracing::info!(scope=%expected,wall_ms=now_ms().saturating_sub(started_at).max(0),"Library folder scan completed");
+            published = true;
         }
         drop(config);
+        drop(writing);
+        if published {
+            self.parts.db.catalogue_scan_clear(root, &worker_id).await?;
+        }
         Ok(())
     }
 }
