@@ -5319,10 +5319,10 @@ pub async fn keep_unowned_migrated(db: &Db, store: &mut ConfigStore) {
 
 /// Brings back files an earlier C# import skipped that a library symlink or STRM file
 /// still points at, now that the importer carries more over. Runs once, in the
-/// background; a run cut short, without a readable library or with provider errors
-/// runs again on the next start.
-// ponytail: remove before beta 1; every alpha install has run it by then. Files written
-// by a run that hit provider errors are left out of the import report.
+/// background; a run cut short or without a readable library runs again on the next
+/// start. It has no providers, so a file that needs one stays skipped, and running again
+/// would not bring it back.
+// ponytail: remove before beta 1; every alpha install has run it by then.
 const SKIPPED_RETRIED_KEY: &str = "upgrade.skipped_retried.5";
 
 pub async fn retry_skipped(db: Db, config: PathBuf, settings: Settings, cancel: CancellationToken) {
@@ -5414,14 +5414,6 @@ pub async fn retry_skipped(db: Db, config: PathBuf, settings: Settings, cancel: 
             skipped = imported.skipped_count,
             "brought back files the C# import skipped that the library links to"
         );
-        if imported.provider_errors > 0 {
-            tracing::warn!(
-                errors = imported.provider_errors,
-                "providers failed while bringing back files the C# import skipped; \
-                 trying again on the next start"
-            );
-            return;
-        }
         let text = format!("{report}\nFiles the library links to, retried:\n{imported}");
         set.push((REPORT_KEY, serde_json::to_string(&text).unwrap_or_default()));
     } else {

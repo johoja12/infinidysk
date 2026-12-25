@@ -4,11 +4,20 @@ use super::{Db, Error, Pool, catalogue::Link, now_ms, on};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::{Component, Path};
+use std::time::Duration;
 use uuid::Uuid;
 const MAX_ENTRIES: i64 = 2_000_000;
 const MAX_LINKS: i64 = 2_000_000;
 const MAX_PATH_BYTES: i64 = 2_000_000_000;
 const BATCH: usize = 256;
+/// The scope of a published generation whose rows are not cleared yet. A claim refuses an
+/// empty scope, so it never matches this one and starts over instead of resuming.
+const PUBLISHED: &str = "";
+/// Scan rows one transaction of [`Db::catalogue_scan_clear`] deletes.
+const CLEAR_ROWS: i64 = 5_000;
+/// The pause between them. A writer waiting for SQLite's lock looks again after 100 ms at
+/// most, so a shorter pause could keep it waiting until its busy timeout.
+const CLEAR_PAUSE: Duration = Duration::from_millis(120);
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Scan {
     pub root: String,
@@ -207,7 +216,8 @@ impl Db {
         Ok(())
     }
     /// Must be called while the current configuration read guard is held and the
-    /// physical root identity still matches the claimed generation.
+    /// physical root identity still matches the claimed generation. After `true`, the
+    /// caller clears the scan rows with [`Db::catalogue_scan_clear`].
     pub async fn catalogue_scan_publish(
         &self,
         root: &str,
@@ -222,12 +232,40 @@ impl Db {
             let pending:i64=sqlx::query_scalar("SELECT COUNT(*) FROM library_scan_dirs WHERE root=$1 AND done=0").bind(root).fetch_one(&mut *tx).await?;
             if pending!=0 {return Ok(false);}
             let generation:i64=sqlx::query_scalar("SELECT generation FROM library_scan WHERE root=$1").bind(root).fetch_one(&mut *tx).await?;
-            sqlx::query("DELETE FROM library_links WHERE root=$1").bind(root).execute(&mut *tx).await?;
-            sqlx::query("INSERT INTO library_links(root,path,relative_path,group_name,item_id,pointer_hash,link_kind,video) SELECT root,path,relative_path,group_name,item_id,pointer_hash,link_kind,video FROM library_scan_links WHERE root=$1").bind(root).execute(&mut *tx).await?;
+            // Most links did not change since the last scan. Rewriting them all held the
+            // write lock for seconds.
+            sqlx::query("DELETE FROM library_links WHERE root=$1 AND NOT EXISTS(SELECT 1 FROM library_scan_links s WHERE s.root=library_links.root AND s.path=library_links.path AND s.relative_path=library_links.relative_path AND s.group_name=library_links.group_name AND s.item_id=library_links.item_id AND s.pointer_hash=library_links.pointer_hash AND s.link_kind=library_links.link_kind AND s.video=library_links.video)").bind(root).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO library_links(root,path,relative_path,group_name,item_id,pointer_hash,link_kind,video) SELECT s.root,s.path,s.relative_path,s.group_name,s.item_id,s.pointer_hash,s.link_kind,s.video FROM library_scan_links s WHERE s.root=$1 AND NOT EXISTS(SELECT 1 FROM library_links l WHERE l.root=s.root AND l.path=s.path)").bind(root).execute(&mut *tx).await?;
             sqlx::query("UPDATE library_catalogue SET scope=$2,scanned_at=$3,completed_generation=$4,error=NULL WHERE root=$1").bind(root).bind(scope).bind(at).bind(generation).execute(&mut *tx).await?;
-            sqlx::query("DELETE FROM library_scan WHERE root=$1 AND worker=$2").bind(root).bind(worker).execute(&mut *tx).await?;
+            sqlx::query("UPDATE library_scan SET scope=$3 WHERE root=$1 AND worker=$2").bind(root).bind(worker).bind(PUBLISHED).execute(&mut *tx).await?;
             tx.commit().await?;true
         }))
+    }
+    /// Deletes the rows of a generation [`Db::catalogue_scan_publish`] published, a few at
+    /// a time so other writers get in between. Stops when another worker claims the root.
+    /// Takes write permits, so the caller must not hold one.
+    pub async fn catalogue_scan_clear(&self, root: &str, worker: &str) -> Result<(), Error> {
+        for table in [
+            "library_scan_seen",
+            "library_scan_dirs",
+            "library_scan_links",
+        ] {
+            let sql = format!(
+                "DELETE FROM {table} WHERE root=$1 AND path IN(SELECT path FROM {table} WHERE root=$1 LIMIT $4) AND EXISTS(SELECT 1 FROM library_scan r WHERE r.root=$1 AND r.worker=$2 AND r.scope=$3)"
+            );
+            loop {
+                let writing = self.write_permit().await;
+                let deleted = on!(self,pool=>sqlx::query(sqlx::AssertSqlSafe(sql.as_str())).bind(root).bind(worker).bind(PUBLISHED).bind(CLEAR_ROWS).execute(pool).await?.rows_affected());
+                drop(writing);
+                if deleted < CLEAR_ROWS.cast_unsigned() {
+                    break;
+                }
+                tokio::time::sleep(CLEAR_PAUSE).await;
+            }
+        }
+        let _writing = self.write_permit().await;
+        on!(self,pool=>sqlx::query("DELETE FROM library_scan WHERE root=$1 AND worker=$2 AND scope=$3").bind(root).bind(worker).bind(PUBLISHED).execute(pool).await?.rows_affected());
+        Ok(())
     }
     pub async fn catalogue_scan_fail(&self, root: &str, worker: &str) -> Result<(), Error> {
         on!(self,pool=>{
