@@ -256,6 +256,72 @@ async fn a_playback_lead_rolls_forward_while_earlier_blocks_are_still_publishing
     assert_eq!(status.jobs[0].verified_bytes, 0);
 }
 
+/// Playback waiting on the file a turn leads pauses the turn. Ending it would throw away
+/// the articles that reader needs next.
+#[tokio::test]
+async fn a_lead_turn_survives_its_own_reader_waiting() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, server, _) =
+        fixture_geometry(&t, false, 0, 148, 1024 * 1024, 4).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    let block =
+        |n: usize| Bytes::copy_from_slice(&corpus.data[n * BLOCK_BYTES..(n + 1) * BLOCK_BYTES]);
+    assert!(cache.put(&lease, 1, block(1)).await.unwrap());
+    // Four connections leave no spare window, so a wait of 250 ms used to end the turn.
+    let stalled = &corpus.articles[2 * BLOCK_BYTES / (1024 * 1024)].message_id;
+    server.stall_article(stalled, 100, Duration::from_millis(1500));
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let mut player = vfs
+        .open(
+            &Node::Item(item),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    player.seek(SeekFrom::Start(BLOCK)).await.unwrap();
+    player.read_exact(&mut [0]).await.unwrap();
+    let turn = tokio::spawn({
+        let queue = Arc::clone(&queue);
+        async move { queue.tick_window(&settings()).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while server.stalled(stalled) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the turn asks for the stalled article");
+    let playback = tokio::spawn(async move {
+        let mut data = vec![0; 2 * BLOCK_BYTES];
+        player.read_exact(&mut data).await.unwrap();
+        (player, data)
+    });
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert!(!playback.is_finished());
+    assert!(!turn.is_finished(), "the turn pauses instead of ending");
+    let (_player, data) = tokio::time::timeout(Duration::from_secs(10), playback)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(data, corpus.data[BLOCK_BYTES + 1..=3 * BLOCK_BYTES]);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    );
+}
+
 #[tokio::test]
 async fn a_competing_cache_write_gets_a_short_retry() {
     let t = Temp::new();
