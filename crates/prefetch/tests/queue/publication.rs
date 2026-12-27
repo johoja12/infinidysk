@@ -323,6 +323,57 @@ async fn a_lead_turn_survives_its_own_reader_waiting() {
 }
 
 #[tokio::test]
+async fn a_lead_turn_can_start_during_its_own_reader_wait_with_spare_capacity() {
+    let t = Temp::new();
+    let article_bytes = 1024 * 1024;
+    let (vfs, item, cache, corpus, server, client) =
+        fixture_geometry(&t, false, 0, 24, article_bytes, 128).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key).unwrap();
+    let block = Bytes::copy_from_slice(&corpus.data[BLOCK_BYTES..2 * BLOCK_BYTES]);
+    assert!(cache.put(&lease, 1, block).await.unwrap());
+    let stalled = &corpus.articles[2 * BLOCK_BYTES / article_bytes].message_id;
+    server.stall_article(stalled, 100, Duration::from_millis(1500));
+
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let mut reader = vfs
+        .open(
+            &Node::Item(item),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reader.seek(SeekFrom::Start(BLOCK)).await.unwrap();
+    reader.read_exact(&mut [0]).await.unwrap();
+    reader.seek(SeekFrom::Start(2 * BLOCK)).await.unwrap();
+    let playback = tokio::spawn(async move { reader.read_exact(&mut [0]).await });
+    let session = vfs.sessions().open().pop().unwrap();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while session
+            .waiting()
+            .is_none_or(|wait| wait < Duration::from_millis(300))
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.shared_warming_window(16), 16);
+    assert!(queue.tick(&settings()).await.unwrap());
+    assert!(!playback.is_finished());
+    assert!(cache.get(&lease, 3).await.is_some());
+    playback.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn a_competing_cache_write_gets_a_short_retry() {
     let t = Temp::new();
     let (vfs, item, cache, _corpus, _server, _client) = fixture(&t, false).await;
