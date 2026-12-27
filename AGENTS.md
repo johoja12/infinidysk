@@ -8,6 +8,8 @@ A Usenet-backed virtual filesystem. It imports NZBs from Sonarr/Radarr through a
 
 Target: a single Rust binary (tokio, axum, rustls, `infinidysk-fuse`, sqlx on SQLite + PostgreSQL) with an embedded React + Vite SPA, shipped as a Linux x64/arm64 Docker image on `ubuntu:26.04` (glibc; no musl/Alpine). macOS is for development and benchmarking only. No Windows.
 
+For deployments to Linux, skip macOS checks. Verify the Linux checks for the exact release source. When the aggregate CI gate fails, inspect its results and proceed only if the canceled or skipped macOS check is the sole cause.
+
 ## Load on demand
 
 These files are binding. Read each one only when the task needs it.
