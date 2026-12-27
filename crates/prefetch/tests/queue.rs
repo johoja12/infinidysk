@@ -309,6 +309,57 @@ async fn durable_queue_warms_shared_cache_and_seeks_use_no_provider() {
     );
 }
 #[tokio::test]
+async fn equivalent_requests_share_one_pending_job_across_intents() {
+    let t = Temp::new();
+    let (vfs, item, _, _, _server, _) = fixture(&t, false).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let ranges = [Range {
+        start: 0,
+        end: key.size(),
+    }];
+    let scope = "a".repeat(64);
+    let automatic = queue.enqueue_automatic(Automatic {
+        item: item.id,
+        ranges: &ranges,
+        priority: 90,
+        intent: Uuid::new_v4(),
+        revision: key.revision(),
+        scope: &scope,
+    });
+    let (first, second) = tokio::join!(automatic, enqueue(&queue, &item));
+    assert_eq!(first.unwrap().id, second.id);
+
+    queue.control(second.id, Operation::Pause).await.unwrap();
+    assert_eq!(enqueue(&queue, &item).await.id, second.id);
+    assert_eq!(queue.status().await.jobs.len(), 1);
+
+    queue.control(second.id, Operation::Cancel).await.unwrap();
+    let replacement = enqueue(&queue, &item).await;
+    assert_ne!(replacement.id, second.id);
+    for _ in 0..4 {
+        queue.tick(&settings()).await.unwrap();
+    }
+    assert!(
+        queue
+            .status()
+            .await
+            .jobs
+            .iter()
+            .any(|job| { job.id == replacement.id && job.state == State::Complete })
+    );
+    let pending = enqueue(&queue, &item).await;
+    assert_ne!(pending.id, replacement.id);
+    let error = queue
+        .control(replacement.id, Operation::Retry)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "equivalent warming job already pending");
+}
+
+#[tokio::test]
 async fn pause_cancel_daily_allowance_and_idempotence_are_durable() {
     let t = Temp::new();
     let (vfs, item, _, _, server, _) = fixture(&t, false).await;
@@ -1192,8 +1243,18 @@ async fn plex_reconciliation_keeps_playback_full_file_warms_in_the_same_scope() 
         .await
         .unwrap()
         .unwrap();
-    let speculative = queue
+    let duplicate = queue
         .enqueue_automatic(enqueue(&full))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(duplicate.id, playback.id);
+    let speculative_range = [Range {
+        start: BLOCK,
+        end: key.size(),
+    }];
+    let speculative = queue
+        .enqueue_automatic(enqueue(&speculative_range))
         .await
         .unwrap()
         .unwrap();

@@ -783,6 +783,25 @@ impl Queue {
             }
             ranges = remaining;
         }
+        // Pending work is shared across request sources. A manual request keeps
+        // the same job and cursor, but it must survive automatic policy changes.
+        if let Some(index) = current
+            .jobs
+            .iter()
+            .position(|job| pending_range(job, key.item(), key.revision(), &ranges))
+        {
+            let existing = &current.jobs[index];
+            if automatic.is_some() || existing.automatic_scope.is_none() {
+                return Ok(Some(existing.clone()));
+            }
+            let mut next = current.clone();
+            let job = &mut next.jobs[index];
+            job.automatic_scope = None;
+            job.priority = job.priority.max(priority);
+            let job = job.clone();
+            self.save(&mut current, next).await?;
+            return Ok(Some(job));
+        }
         // Never edit ranges while the executor owns a selected job.
         let idle_step = backfill_scope.and_then(|_| self.step.try_lock().ok());
         if let Some(existing) = current.jobs.iter().find(|j| {
@@ -894,11 +913,26 @@ impl Queue {
         );
         let mut current = self.lock_ledger().await?;
         let mut next = current.clone();
-        let job = next
+        let index = next
             .jobs
-            .iter_mut()
-            .find(|j| j.id == id)
+            .iter()
+            .position(|j| j.id == id)
             .context("prefetch job not found")?;
+        let job = &next.jobs[index];
+        if matches!(operation, Operation::Retry)
+            && matches!(job.state, State::Failed | State::Expired | State::Complete)
+        {
+            ensure!(
+                !next.jobs.iter().any(|other| pending_range(
+                    other,
+                    job.item,
+                    &job.revision,
+                    &job.ranges
+                )),
+                "equivalent warming job already pending"
+            );
+        }
+        let job = &mut next.jobs[index];
         match operation {
             Operation::Pause if job.state == State::Queued => job.state = State::Paused,
             Operation::Resume if job.state == State::Paused => job.state = State::Queued,
@@ -2173,6 +2207,13 @@ fn select_job<'a>(
         }
     }
     manual.map(|job| (job, automatic_turn))
+}
+
+fn pending_range(job: &Job, item: Uuid, revision: &str, ranges: &[Range]) -> bool {
+    matches!(job.state, State::Queued | State::Paused)
+        && job.item == item
+        && job.revision == revision
+        && job.ranges == ranges
 }
 
 fn runnable(job: &Job, now: i64) -> bool {
