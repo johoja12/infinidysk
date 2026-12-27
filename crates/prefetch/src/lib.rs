@@ -344,8 +344,8 @@ struct Pressure {
 
 // A brief wait can be a local cache read. Pinning the whole next turn to
 // two articles can drain the very lead that keeps this reader off the wire.
-// New turns still hold at 250 ms. An admitted turn may ask for more through
-// a slower read only while the blocking lane and provider reserve are free.
+// A matching lead can keep filling through a slower read only while
+// the blocking lane and provider reserve are free.
 // Otherwise a provider slower than 250 ms can lose every attempted block.
 fn relevant_wait(
     wait: Duration,
@@ -1032,16 +1032,15 @@ impl Queue {
     }
 
     fn warming_mode(&self) -> WarmingMode {
-        self.warming_mode_with_ceiling(SHARED_WARM_ARTICLES, None, false)
+        self.warming_mode_with_ceiling(SHARED_WARM_ARTICLES, None)
     }
 
     fn warming_mode_with_ceiling(
         &self,
         ceiling: usize,
         full_file_lead: Option<ItemId>,
-        in_flight: bool,
     ) -> WarmingMode {
-        let pressure = self.playback_pressure(full_file_lead, in_flight);
+        let pressure = self.playback_pressure(full_file_lead);
         let mode = WarmingMode::for_playback(
             pressure.playback || pressure.reopening,
             pressure.lead_wait.max(pressure.other_wait),
@@ -1057,7 +1056,7 @@ impl Queue {
         }
     }
 
-    fn playback_pressure(&self, full_file_lead: Option<ItemId>, in_flight: bool) -> Pressure {
+    fn playback_pressure(&self, full_file_lead: Option<ItemId>) -> Pressure {
         let now = Instant::now();
         let open = self.vfs.sessions().open();
         let any_open = !open.is_empty();
@@ -1093,8 +1092,7 @@ impl Queue {
             };
             let same_file = full_file_lead == Some(session.item);
             let wait = relevant_wait(wait, same_file, || {
-                in_flight
-                    && self.vfs.shared_warming_window(SHARED_WARM_ARTICLES) == SHARED_WARM_ARTICLES
+                self.vfs.shared_warming_window(SHARED_WARM_ARTICLES) == SHARED_WARM_ARTICLES
             });
             let longest = if same_file {
                 &mut lead_wait
@@ -1192,7 +1190,7 @@ impl Queue {
         lead: Option<ItemId>,
         hold: &AtomicBool,
     ) -> bool {
-        let pressure = self.playback_pressure(lead, true);
+        let pressure = self.playback_pressure(lead);
         let held = |wait: Option<Duration>| wait.is_some_and(|wait| wait >= HOLD_WARMING_AFTER);
         // The articles in flight are the next ones this reader needs, and dropping them
         // frees nothing: providers send every requested reply before a new turn may start.
@@ -1222,7 +1220,8 @@ impl Queue {
             .configure(settings.enabled, settings.daily_wire_bytes);
         let mut mode = self.warming_mode();
         if !settings.enabled
-            || mode == WarmingMode::Held
+            || (mode == WarmingMode::Held
+                && self.vfs.shared_warming_window(SHARED_WARM_ARTICLES) < SHARED_WARM_ARTICLES)
             || self
                 .vfs
                 .native_cache()
@@ -1230,7 +1229,7 @@ impl Queue {
         {
             return Ok(false);
         }
-        if matches!(mode, WarmingMode::Shared(_)) && !self.vfs.warming_drained() {
+        if mode != WarmingMode::Idle && !self.vfs.warming_drained() {
             // Short drains between windows should not pay the worker's full idle
             // delay. Keep admission closed until every old ticket is released.
             let drained = tokio::time::timeout(WARM_DRAIN_GRACE, async {
@@ -1240,13 +1239,27 @@ impl Queue {
             })
             .await;
             mode = self.warming_mode();
-            if drained.is_err() || mode == WarmingMode::Held {
+            if drained.is_err() {
                 return Ok(false);
             }
         }
         settings.validate()?;
         let now = now_ms();
         let positions = self.playback_positions();
+        let mut permitted_leads = HashSet::new();
+        if mode == WarmingMode::Held {
+            for &(item, _) in positions.keys() {
+                if matches!(
+                    self.warming_mode_with_ceiling(SHARED_WARM_ARTICLES, Some(item)),
+                    WarmingMode::Shared(_)
+                ) {
+                    permitted_leads.insert(item);
+                }
+            }
+            if permitted_leads.is_empty() {
+                return Ok(false);
+            }
+        }
         let mut lead = self.lead.lock().await;
         let snapshot = lead.refresh(&self.db, &self.vfs, &positions).await;
         let selected = {
@@ -1287,14 +1300,25 @@ impl Queue {
                 dirty |= compact_pending_gaps(&mut next.jobs, now);
             }
             let priority = select_lead_job(
-                &next.jobs,
+                next.jobs.iter().filter(|job| {
+                    mode != WarmingMode::Held
+                        || (full_file_warm(job) && permitted_leads.contains(&ItemId(job.item)))
+                }),
                 now,
                 &snapshot.frontiers,
                 &positions,
-                self.lead_turns.load(Ordering::Relaxed),
+                if mode == WarmingMode::Held {
+                    // The regular rotation cannot do source work during a hold.
+                    0
+                } else {
+                    self.lead_turns.load(Ordering::Relaxed)
+                },
             );
             let job = priority.map_or_else(
                 || {
+                    if mode == WarmingMode::Held {
+                        return None;
+                    }
                     select_job(
                         &next.jobs,
                         now,
@@ -1324,7 +1348,7 @@ impl Queue {
             self.last_turn_manual
                 .store(job.automatic_scope.is_none(), Ordering::Relaxed);
             self.automatic_turn.store(next_turn, Ordering::Relaxed);
-        } else {
+        } else if mode != WarmingMode::Held {
             self.lead_turns.fetch_add(1, Ordering::Relaxed);
         }
         let rate = self
@@ -1383,6 +1407,23 @@ impl Queue {
         } else {
             false
         };
+        // A global hold can only admit work that extends the stalled file's
+        // lead. Recheck the waits and available reserve at that frontier.
+        let mode = if serving_lead && mode != WarmingMode::Idle {
+            self.warming_mode_with_ceiling(
+                if full_file {
+                    usize::MAX
+                } else {
+                    EXPANDED_LEAD_WARM_ARTICLES
+                },
+                full_file.then_some(ItemId(job.item)),
+            )
+        } else {
+            mode
+        };
+        if mode == WarmingMode::Held {
+            return Ok(false);
+        }
         let ahead = offset != job.offset;
         if !ahead && let Some(bytes) = cache.get(&lease, offset / BLOCK).await {
             self.checkpoint(&job, bytes.len() as u64, false).await?;
@@ -1404,22 +1445,11 @@ impl Queue {
             return Ok(false);
         }
         let hold = Arc::new(AtomicBool::new(false));
-        if self.warming_interrupted(mode, None, &hold) {
+        let active_lead = (serving_lead && full_file && matches!(mode, WarmingMode::Shared(_)))
+            .then_some(ItemId(job.item));
+        if self.warming_interrupted(mode, active_lead, &hold) || hold.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        let mode = if serving_lead && matches!(mode, WarmingMode::Shared(_)) {
-            self.warming_mode_with_ceiling(
-                if full_file {
-                    usize::MAX
-                } else {
-                    EXPANDED_LEAD_WARM_ARTICLES
-                },
-                full_file.then_some(ItemId(job.item)),
-                false,
-            )
-        } else {
-            mode
-        };
         let (shared_window, blocks) = match mode {
             WarmingMode::Held => return Ok(false),
             WarmingMode::Shared(window) => {
@@ -1445,8 +1475,6 @@ impl Queue {
             return Ok(false);
         };
         end = reserved_end;
-        let active_lead =
-            (serving_lead && full_file && shared_window.is_some()).then_some(ItemId(job.item));
         let mut reader = self
             .vfs
             .open_warming(
@@ -1685,7 +1713,7 @@ impl Queue {
         end: u64,
         target: u64,
     ) -> anyhow::Result<Growth> {
-        match self.warming_mode_with_ceiling(usize::MAX, Some(window.item), true) {
+        match self.warming_mode_with_ceiling(usize::MAX, Some(window.item)) {
             // A new capacity class needs a new turn to choose its window.
             WarmingMode::Shared(articles) if shared_blocks(articles) > window.blocks => {
                 return Ok(Growth::Finish);
@@ -2069,7 +2097,7 @@ fn can_extend_lead(job: &Job, offset: u64) -> bool {
 }
 
 fn select_lead_job<'a>(
-    jobs: &'a [Job],
+    jobs: impl Iterator<Item = &'a Job>,
     now: i64,
     frontiers: &HashMap<ItemId, lead::Frontier>,
     positions: &HashMap<(ItemId, u64), lead::PlaybackPosition>,
@@ -2078,8 +2106,7 @@ fn select_lead_job<'a>(
     if lead_turns >= MAX_LEAD_TURNS {
         return None;
     }
-    jobs.iter()
-        .filter(|job| runnable(job, now))
+    jobs.filter(|job| runnable(job, now))
         .filter_map(|job| {
             let item = ItemId(job.item);
             let frontier = frontiers.get(&item)?;
@@ -2536,7 +2563,7 @@ mod scheduling_tests {
         )]);
         let jobs = [unrelated, playing];
         let selected =
-            |turn| select_lead_job(&jobs, 10, &frontiers, &positions, turn).map(|j| j.id);
+            |turn| select_lead_job(jobs.iter(), 10, &frontiers, &positions, turn).map(|j| j.id);
         for turn in 0..MAX_LEAD_TURNS {
             assert_eq!(selected(turn), Some(jobs[1].id));
         }
@@ -2545,9 +2572,9 @@ mod scheduling_tests {
             select_job(&jobs, 10, &HashSet::new(), 0, true).map(|(j, _)| j.id),
             Some(jobs[0].id)
         );
-        assert!(select_lead_job(&jobs, 10, &frontiers, &HashMap::new(), 0).is_none());
+        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &HashMap::new(), 0).is_none());
         frontiers.get_mut(&item).unwrap().offset = 3 * BLOCK;
-        assert!(select_lead_job(&jobs, 10, &frontiers, &positions, 0).is_none());
+        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &positions, 0).is_none());
     }
 
     #[test]
@@ -2771,7 +2798,7 @@ mod warming_mode_tests {
     }
 
     #[test]
-    fn a_slow_read_can_only_keep_an_admitted_lead_with_spare_capacity() {
+    fn a_slow_read_can_only_share_a_matching_lead_with_spare_capacity() {
         let slow = Duration::from_millis(500);
         assert_eq!(relevant_wait(slow, true, || true), None);
         assert_eq!(relevant_wait(slow, true, || false), Some(slow));
@@ -2972,7 +2999,7 @@ mod bulk_cursor_tests {
             "no playback priority"
         );
         assert!(
-            !queue.playback_pressure(None, false).playback,
+            !queue.playback_pressure(None).playback,
             "warming need not yield"
         );
         assert_eq!(
