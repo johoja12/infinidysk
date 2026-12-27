@@ -1347,6 +1347,7 @@ mod tests {
             )
             .await
             .unwrap();
+        assert!(manual.automatic_scope.is_none());
         f.state.mode.store(4, Ordering::SeqCst);
         let running = {
             let s = Arc::clone(&f.service);
@@ -1674,8 +1675,9 @@ mod tests {
                 .any(|p| p.source == Source::Library)
         );
         let jobs = f.queue.status().await.jobs;
-        assert_eq!(jobs.len(), 2);
-        assert!(jobs.iter().all(|job| job.priority == 30));
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].priority, 30);
+        assert_eq!(jobs[0].item, f.files[0].id.0);
         f.state.mode.store(6, Ordering::SeqCst);
         f.service.tick(true).await.unwrap();
         let failed = f.service.snapshot().await;
