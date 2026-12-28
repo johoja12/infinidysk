@@ -984,6 +984,7 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
             },
         )
         .await
+        .unwrap()
         .unwrap();
 
     let lease = cache.lease(key.clone()).unwrap();
@@ -1184,12 +1185,18 @@ async fn plex_reconciliation_keeps_playback_full_file_warms_in_the_same_scope() 
     let playback = queue
         .enqueue_automatic_origin(enqueue(&full), origin.clone())
         .await
+        .unwrap()
         .unwrap();
     let preview = queue
         .enqueue_automatic_origin(enqueue(&partial), origin)
         .await
+        .unwrap()
         .unwrap();
-    let speculative = queue.enqueue_automatic(enqueue(&full)).await.unwrap();
+    let speculative = queue
+        .enqueue_automatic(enqueue(&full))
+        .await
+        .unwrap()
+        .unwrap();
 
     queue
         .reconcile_automatic(Some(&scope), Some(&std::collections::HashSet::new()))
