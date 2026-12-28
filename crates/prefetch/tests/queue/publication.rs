@@ -256,6 +256,162 @@ async fn a_playback_lead_rolls_forward_while_earlier_blocks_are_still_publishing
     assert_eq!(status.jobs[0].verified_bytes, 0);
 }
 
+async fn wait_for_writes(storage: &SlowStorage, count: usize) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while storage.writes.load(Ordering::Relaxed) < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("writes run beside each other");
+}
+
+/// With nothing playing, one turn writes several blocks at a time and keeps taking more
+/// of the file, instead of stopping for each write and restarting for each window.
+#[tokio::test]
+async fn an_idle_sweep_rolls_forward_while_earlier_blocks_are_still_publishing() {
+    let t = Temp::new();
+    let (vfs, item, cache, _corpus, server, _) =
+        fixture_geometry(&t, false, 0, 148, 1024 * 1024, 256).await;
+    let storage = storage(&t, &cache).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let turn = tokio::spawn({
+        let queue = Arc::clone(&queue);
+        async move { queue.tick_window(&settings()).await }
+    });
+    wait_for_writes(&storage, 3).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(storage.writes.load(Ordering::Relaxed), 3);
+    let status = queue.status().await;
+    assert_eq!(status.charged_fill_bytes, 32 * BLOCK);
+    assert_eq!(status.jobs[0].verified_bytes, 0);
+
+    // One quarter of the window is written: the same turn takes the rest of the file.
+    storage.release.add_permits(8);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while queue.status().await.charged_fill_bytes == 32 * BLOCK {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the window rolls forward inside one turn");
+    assert!(!turn.is_finished());
+
+    storage.release.add_permits(64);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(20), turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    );
+    let status = queue.status().await;
+    assert_eq!(status.jobs[0].state, State::Complete);
+    assert_eq!(status.jobs[0].verified_bytes, key.size());
+    assert_eq!(status.charged_fill_bytes, key.size());
+    assert_eq!(server.body_commands(), 148, "no article is fetched twice");
+}
+
+/// Starts an idle sweep of four blocks and stops with three writes in flight.
+async fn sweep_with_writes_in_flight(
+    queue: &Arc<Queue>,
+    storage: &SlowStorage,
+) -> tokio::task::JoinHandle<anyhow::Result<bool>> {
+    let turn = tokio::spawn({
+        let queue = Arc::clone(queue);
+        async move { queue.tick_window(&settings()).await }
+    });
+    wait_for_writes(storage, 3).await;
+    turn
+}
+
+/// Controls admit no further block, even one that is already downloaded. Writes in
+/// flight stay unacknowledged, and a resumed job finds them in the cache.
+#[tokio::test]
+async fn controls_stop_an_idle_sweep_at_the_writes_in_flight() {
+    for operation in [Operation::Pause, Operation::Cancel] {
+        let t = Temp::new();
+        let (vfs, item, cache, _corpus, _server, _) = fixture_sized(&t, false, 0, 64).await;
+        let storage = storage(&t, &cache).await;
+        let key = vfs.cache_key(&item).await.unwrap();
+        let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+            .await
+            .unwrap();
+        let job = enqueue(&queue, &item).await;
+        let turn = sweep_with_writes_in_flight(&queue, &storage).await;
+        queue.control(job.id, operation).await.unwrap();
+        storage.release.add_permits(64);
+        tokio::time::timeout(Duration::from_secs(10), turn)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
+        let covered = storage.cache.coverage(&key).await.unwrap();
+        assert_eq!(
+            covered.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+            [(0, 3 * BLOCK)],
+            "controls must not publish buffered future blocks"
+        );
+        if matches!(operation, Operation::Cancel) {
+            continue;
+        }
+
+        queue.control(job.id, Operation::Resume).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while queue.status().await.jobs[0].state != State::Complete {
+                if !queue.tick_window(&settings()).await.unwrap() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let status = queue.status().await;
+        assert_eq!(status.jobs[0].cached_bytes, 3 * BLOCK);
+        assert_eq!(status.jobs[0].source_bytes, BLOCK);
+    }
+}
+
+#[tokio::test]
+async fn an_idle_sweep_revalidates_the_source_before_each_write() {
+    let t = Temp::new();
+    let (vfs, item, cache, _corpus, _server, _) = fixture_sized(&t, false, 0, 64).await;
+    let storage = storage(&t, &cache).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let turn = sweep_with_writes_in_flight(&queue, &storage).await;
+    let id = item.meta_blob.unwrap();
+    let mut meta = blob::decode_meta(&vfs.db().blob(id).await.unwrap().unwrap()).unwrap();
+    if let FileMeta::Nzb(n) = &mut meta {
+        n.segments.items[0].id = "replacement@test.invalid".into();
+    }
+    vfs.db()
+        .update_blob(id, &blob::encode_meta(&meta).unwrap())
+        .await
+        .unwrap();
+    storage.release.add_permits(64);
+    tokio::time::timeout(Duration::from_secs(10), turn)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(queue.status().await.jobs[0].state, State::Superseded);
+    let covered = storage.cache.coverage(&key).await.unwrap();
+    assert_eq!(
+        covered.iter().map(|r| (r.start, r.end)).collect::<Vec<_>>(),
+        [(0, 3 * BLOCK)],
+        "a source change cannot publish the next buffered block"
+    );
+}
+
 #[tokio::test]
 async fn a_competing_cache_write_gets_a_short_retry() {
     let t = Temp::new();

@@ -54,6 +54,9 @@ const MAX_LEAD_TURNS: usize = 3;
 /// Blocks a lead turn may write at once while it keeps reading. The default
 /// buffer budget has six slots, so this leaves two for playback's own writes.
 const LEAD_PUBLICATIONS: usize = 3;
+/// Windows one idle turn may fill before other queued work gets its turn. Each new
+/// turn starts with nothing in flight, so short turns leave the providers unused.
+const IDLE_WARM_WINDOWS: u64 = 2;
 const MAX_RANGES: usize = 64;
 const RETRY_MS: i64 = 5 * 60 * 1000;
 const EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -1389,7 +1392,8 @@ impl Queue {
                 let limit = shared_blocks(window);
                 (Some(window), blocks.min(limit))
             }
-            WarmingMode::Idle => (None, blocks.min(EXPANDED_LEAD_WARM_BLOCKS)),
+            // Wide enough that one slow article does not empty the full article window.
+            WarmingMode::Idle => (None, blocks.min(LARGE_LEAD_WARM_BLOCKS)),
         };
         let mut end = job.ranges[job.range]
             .end
@@ -1433,6 +1437,9 @@ impl Queue {
                         position.offset,
                     )
                 });
+        if mode == WarmingMode::Idle && !serving_lead && blocks > 1 {
+            rolling = Some(Rolling::idle(blocks, offset, job.ranges[job.range].end));
+        }
         // Other work keeps one write at a time, checkpointed before the next read.
         let depth = if rolling.is_some() {
             LEAD_PUBLICATIONS
@@ -1473,7 +1480,9 @@ impl Queue {
                     Growth::To(grown) => {
                         end = grown;
                         reader.set_end(end);
-                        self.lead_turns.store(window.spent(end), Ordering::Relaxed);
+                        if window.lead.is_some() {
+                            self.lead_turns.store(window.spent(end), Ordering::Relaxed);
+                        }
                         if end < target || end == window.limit {
                             rolling = None;
                         }
@@ -1629,7 +1638,7 @@ impl Queue {
         Ok(Some(end))
     }
 
-    /// Reserves more of the source for an active lead turn.
+    /// Reserves more of the source for an active rolling turn.
     #[allow(
         clippy::too_many_arguments,
         reason = "one turn's identity, position and policy, used by a single caller"
@@ -1645,20 +1654,25 @@ impl Queue {
         end: u64,
         target: u64,
     ) -> anyhow::Result<Growth> {
-        match self.warming_mode_with_ceiling(usize::MAX, Some(window.item), true) {
-            // A new capacity class needs a new turn to choose its window.
-            WarmingMode::Shared(articles) if shared_blocks(articles) > window.blocks => {
+        if let Some(item) = window.lead {
+            match self.warming_mode_with_ceiling(usize::MAX, Some(item), true) {
+                // A new capacity class needs a new turn to choose its window.
+                WarmingMode::Shared(articles) if shared_blocks(articles) > window.blocks => {
+                    return Ok(Growth::Finish);
+                }
+                WarmingMode::Shared(articles) if shared_blocks(articles) == window.blocks => {}
+                WarmingMode::Shared(_) | WarmingMode::Held => return Ok(Growth::Later),
+                WarmingMode::Idle => return Ok(Growth::Finish),
+            }
+            if !self
+                .playback_positions()
+                .get(&(item, key.size()))
+                .is_some_and(|position| window.follows(position.offset, offset))
+            {
                 return Ok(Growth::Finish);
             }
-            WarmingMode::Shared(articles) if shared_blocks(articles) == window.blocks => {}
-            WarmingMode::Shared(_) | WarmingMode::Held => return Ok(Growth::Later),
-            WarmingMode::Idle => return Ok(Growth::Finish),
-        }
-        if !self
-            .playback_positions()
-            .get(&(window.item, key.size()))
-            .is_some_and(|position| window.follows(position.offset, offset))
-        {
+        } else if self.warming_mode() != WarmingMode::Idle {
+            // Playback started. The next turn shares the providers with it.
             return Ok(Growth::Finish);
         }
         let coverage = cache.coverage(key).await?;
@@ -1889,7 +1903,9 @@ fn first_cached(coverage: &[Coverage], from: u64, size: u64) -> Option<u64> {
 /// Keeps a full-file lead turn's source window a fixed distance ahead of its reads,
 /// so fetching continues while earlier blocks are written.
 struct Rolling {
-    item: ItemId,
+    /// The file whose reader this turn stays ahead of; `None` sweeps a job while
+    /// nothing plays.
+    lead: Option<ItemId>,
     /// Window size in blocks, set by the spare capacity when the turn began.
     blocks: u64,
     start: u64,
@@ -1910,7 +1926,7 @@ impl Rolling {
     ) -> Self {
         let windows = 1 + MAX_LEAD_TURNS.saturating_sub(turns) as u64;
         Self {
-            item,
+            lead: Some(item),
             blocks,
             start,
             limit: start
@@ -1918,6 +1934,19 @@ impl Rolling {
                 .min(range_end),
             turns,
             cursor,
+        }
+    }
+
+    fn idle(blocks: u64, start: u64, range_end: u64) -> Self {
+        Self {
+            lead: None,
+            blocks,
+            start,
+            limit: start
+                .saturating_add(IDLE_WARM_WINDOWS * blocks * BLOCK)
+                .min(range_end),
+            turns: 0,
+            cursor: start,
         }
     }
 
@@ -2787,6 +2816,16 @@ mod rolling_tests {
             Rolling::new(ITEM, 64, 0, 70 * BLOCK, 1, 0).limit,
             70 * BLOCK
         );
+    }
+
+    #[test]
+    fn an_idle_turn_is_bounded_so_other_work_gets_its_turn() {
+        let window = Rolling::idle(32, 10 * BLOCK, 1000 * BLOCK);
+        assert_eq!(window.limit, 74 * BLOCK);
+        assert_eq!(window.target(17 * BLOCK, 42 * BLOCK), None);
+        assert_eq!(window.target(18 * BLOCK, 42 * BLOCK), Some(50 * BLOCK));
+        assert_eq!(window.target(60 * BLOCK, 66 * BLOCK), Some(74 * BLOCK));
+        assert_eq!(Rolling::idle(32, 0, 40 * BLOCK).limit, 40 * BLOCK);
     }
 
     #[test]
