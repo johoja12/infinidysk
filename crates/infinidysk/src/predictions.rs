@@ -1568,7 +1568,7 @@ mod tests {
         assert_eq!(f.queue.status().await.jobs.len(), 2);
     }
     #[tokio::test]
-    async fn automatic_warming_and_playback_share_verified_cache_without_nntp_reads() {
+    async fn predictions_skip_cached_files_and_admit_them_after_eviction() {
         use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
         let f = fixture().await;
         let expected = Corpus::generate(1025, 16, 256 * 1024).data;
@@ -1579,18 +1579,10 @@ mod tests {
             assert!(cache.put(&lease, 0, expected.clone().into()).await.unwrap());
         }
         f.service.tick(true).await.unwrap();
-        let options = f.config.read().await.settings().prefetch.clone();
-        assert!(f.queue.tick(&options).await.unwrap());
-        assert!(f.queue.tick(&options).await.unwrap());
+        assert_eq!(f.service.snapshot().await.predictions.len(), 2);
+        assert!(f.service.snapshot().await.warning.is_none());
+        assert!(f.queue.status().await.jobs.is_empty());
         assert_eq!(f.server.body_commands(), 0);
-        assert!(
-            f.queue
-                .status()
-                .await
-                .jobs
-                .iter()
-                .all(|j| j.source_bytes == 0 && j.cached_bytes == BLOCK)
-        );
         let mut reader = f
             .vfs
             .open(
@@ -1617,6 +1609,21 @@ mod tests {
             "cache diagnostics: {:?}",
             f.vfs.native_cache().unwrap().stats().await.unwrap()
         );
+        drop(reader);
+        let key = f.vfs.cache_key(&f.files[0]).await.unwrap();
+        assert!(
+            f.vfs
+                .native_cache()
+                .unwrap()
+                .evict(&key, "fixture")
+                .await
+                .unwrap()
+        );
+        f.service.tick(true).await.unwrap();
+        let jobs = f.queue.status().await.jobs;
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].item, f.files[0].id.0);
+        assert_eq!(jobs[0].state, infinidysk_prefetch::State::Queued);
     }
     #[tokio::test]
     async fn mismatched_playing_media_version_is_not_guessed_from_metadata() {

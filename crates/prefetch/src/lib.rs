@@ -590,9 +590,19 @@ impl Queue {
         priority: u8,
         intent: Uuid,
     ) -> anyhow::Result<Job> {
-        self.admit(item, ranges, priority, intent, None).await
+        self.admit_attributed(
+            item,
+            ranges,
+            priority,
+            intent,
+            None,
+            &Attribution::default(),
+        )
+        .await?
+        .context("manual warming admission skipped")
     }
-    pub async fn enqueue_automatic(&self, request: Automatic<'_>) -> anyhow::Result<Job> {
+    /// Skips creating a job when all requested ranges are already cached.
+    pub async fn enqueue_automatic(&self, request: Automatic<'_>) -> anyhow::Result<Option<Job>> {
         self.enqueue_automatic_attributed(request, &Attribution::default())
             .await
     }
@@ -600,8 +610,8 @@ impl Queue {
         &self,
         request: Automatic<'_>,
         attribution: &Attribution,
-    ) -> anyhow::Result<Job> {
-        let job = self
+    ) -> anyhow::Result<Option<Job>> {
+        let Some(job) = self
             .admit_attributed(
                 request.item,
                 request.ranges,
@@ -611,7 +621,9 @@ impl Queue {
                 attribution,
             )
             .await?
-            .context("Plex warming admission skipped")?;
+        else {
+            return Ok(None);
+        };
         if job.state == State::Complete {
             let item = self
                 .db
@@ -634,22 +646,24 @@ impl Queue {
                     .any(|c| c.start <= r.start && c.end >= r.end)
             }) {
                 self.control(job.id, Operation::Retry).await?;
-                return self
+                let retried = self
                     .status()
                     .await
                     .jobs
                     .into_iter()
                     .find(|j| j.id == job.id)
-                    .context("prediction job no longer exists");
+                    .context("prediction job no longer exists")?;
+                return Ok(Some(retried));
             }
         }
-        Ok(job)
+        Ok(Some(job))
     }
+    /// Skips creating a job when all requested ranges are already cached.
     pub async fn enqueue_automatic_origin(
         &self,
         request: Automatic<'_>,
         origin: PolicyOrigin,
-    ) -> anyhow::Result<Job> {
+    ) -> anyhow::Result<Option<Job>> {
         self.enqueue_automatic_attributed(
             request,
             &Attribution {
@@ -702,25 +716,6 @@ impl Queue {
         }
         drop(current);
         Ok(())
-    }
-    async fn admit(
-        &self,
-        item: ItemId,
-        ranges: &[Range],
-        priority: u8,
-        intent: Uuid,
-        automatic: Option<(&str, &str, Family)>,
-    ) -> anyhow::Result<Job> {
-        self.admit_attributed(
-            item,
-            ranges,
-            priority,
-            intent,
-            automatic,
-            &Attribution::default(),
-        )
-        .await?
-        .context("warming admission skipped")
     }
     async fn admit_attributed(
         &self,
@@ -791,6 +786,16 @@ impl Queue {
                     || matches!(j.state, State::Queued | State::Paused | State::Complete))
         }) {
             return Ok(Some(existing.clone()));
+        }
+        if automatic.is_some() && backfill_scope.is_none() && !cache.recovery_mode() {
+            let coverage = cache.coverage(&key).await?;
+            if ranges.iter().all(|range| {
+                coverage
+                    .iter()
+                    .any(|cached| cached.start <= range.start && cached.end >= range.end)
+            }) {
+                return Ok(None);
+            }
         }
         let mut next = current.clone();
         if idle_step.is_some()
@@ -975,8 +980,8 @@ impl Queue {
             let digest = hash.finalize();
             let mut bytes = [0; 16];
             bytes.copy_from_slice(&digest[..16]);
-            let job = self
-                .admit(
+            let Some(job) = self
+                .admit_attributed(
                     id,
                     &[Range {
                         start: 0,
@@ -985,8 +990,12 @@ impl Queue {
                     40,
                     Uuid::from_bytes(bytes),
                     Some((&scope, key.revision(), Family::Read)),
+                    &Attribution::default(),
                 )
-                .await?;
+                .await?
+            else {
+                continue;
+            };
             if job.state == State::Complete {
                 let Some(cache) = self.vfs.native_cache() else {
                     continue;
