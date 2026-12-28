@@ -252,6 +252,12 @@ enum WarmCoverageRank {
     Poor,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum SpeedRank {
+    Ordinary,
+    Slow,
+}
+
 /// Lower first. Priority always wins, including when only a fallback has spare capacity.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Preference {
@@ -262,9 +268,14 @@ struct Preference {
     probe_not_due: bool,
     saturated: bool,
     warm_coverage: WarmCoverageRank,
+    speed: SpeedRank,
     primary_load: usize,
     fallback_load: usize,
 }
+
+/// A provider this many times slower than the fastest on its level is left out of urgent
+/// reads while a faster one has room. Smaller differences are within normal variation.
+const SLOW_FACTOR: (u64, u64) = (3, 2);
 
 struct PreferenceQuery<'a> {
     workload: Workload,
@@ -274,6 +285,22 @@ struct PreferenceQuery<'a> {
     avoid: Option<u32>,
     is_hedge: bool,
     ramping: bool,
+    /// For a read a player waits for: each level's fastest [`Stats::pace`], by priority.
+    fastest: Option<&'a HashMap<u32, u64>>,
+}
+
+/// The fastest measured pace of each priority level, from providers that can serve now.
+fn fastest_paces(providers: &[Entry]) -> HashMap<u32, u64> {
+    let mut fastest = HashMap::new();
+    for entry in providers.iter().filter(|entry| entry.eligible()) {
+        if let Some(pace) = entry.stats.pace() {
+            fastest
+                .entry(entry.provider.priority)
+                .and_modify(|best: &mut u64| *best = pace.min(*best))
+                .or_insert(pace);
+        }
+    }
+    fastest
 }
 
 impl Entry {
@@ -295,6 +322,7 @@ impl Entry {
             avoid,
             is_hedge,
             ramping,
+            fastest,
         } = *query;
         let pool = &self.provider.pool;
         let stream = workload == Workload::Stream;
@@ -346,6 +374,17 @@ impl Entry {
         } else {
             HedgeRank::Ordinary
         };
+        // An unmeasured provider is not slow, so it gets its first samples.
+        let speed = if fastest
+            .and_then(|fastest| fastest.get(&priority))
+            .zip(self.stats.pace())
+            .is_some_and(|(&best, pace)| {
+                pace.saturating_mul(SLOW_FACTOR.1) > best.saturating_mul(SLOW_FACTOR.0)
+            }) {
+            SpeedRank::Slow
+        } else {
+            SpeedRank::Ordinary
+        };
         Preference {
             priority,
             circuit,
@@ -362,6 +401,7 @@ impl Entry {
             } else {
                 WarmCoverageRank::Ordinary
             },
+            speed,
             primary_load,
             fallback_load,
         }
@@ -933,6 +973,7 @@ impl Client {
                     avoid: hint.connection,
                     is_hedge: true,
                     ramping: false,
+                    fastest: None,
                 })
             })
             .min()
@@ -1767,17 +1808,25 @@ impl Client {
         };
         let size = base.probe.as_ref().map(|probe| probe.size);
         let ramping = base.ramping && !base.demand.as_ref().is_some_and(Demand::is_unramped);
-        let query = PreferenceQuery {
-            workload,
-            lane,
-            size,
-            head,
-            avoid: hint.connection,
-            is_hedge,
-            ramping,
+        let order = {
+            // Data is delivered in order, so one slow article at the front holds back all the
+            // others. Once the reader has a lead, every provider's bandwidth counts instead.
+            let fastest = (track_stall && (ramping || lane == PermitLane::Blocking))
+                .then(|| fastest_paces(providers));
+            let query = PreferenceQuery {
+                workload,
+                lane,
+                size,
+                head,
+                avoid: hint.connection,
+                is_hedge,
+                ramping,
+                fastest: fastest.as_ref(),
+            };
+            let mut order: Vec<_> = providers.iter().collect();
+            order.sort_by_cached_key(|entry| entry.preference(&query));
+            order
         };
-        let mut order: Vec<_> = providers.iter().collect();
-        order.sort_by_cached_key(|entry| entry.preference(&query));
 
         let mut state = CascadeState::default();
         // When every circuit is open, try them anyway: the fault is likely ours.
@@ -2265,6 +2314,98 @@ mod tests {
         .await
         .unwrap()
         .unwrap()
+    }
+
+    /// Two providers on one level, the slower one first, with these measured transfer times.
+    async fn paced_client(
+        corpus: &Corpus,
+        paces: [Option<u64>; 2],
+    ) -> (Client, [LoopbackServer; 2]) {
+        let start = || LoopbackServer::start(corpus.articles.clone());
+        let servers = [start().await.unwrap(), start().await.unwrap()];
+        let downloads = Downloads::new(8);
+        let client = Client::new([
+            provider(&servers[0], &downloads),
+            provider(&servers[1], &downloads),
+        ]);
+        for (entry, pace) in client.snapshot().iter().zip(paces) {
+            if let Some(millis) = pace {
+                entry
+                    .stats
+                    .transferred(1024 * 1024, Duration::from_millis(millis));
+            }
+        }
+        (client, servers)
+    }
+
+    #[tokio::test]
+    async fn urgent_reads_go_to_clearly_faster_providers() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        for (paces, ramping, blocking, expected) in [
+            // Opening read-ahead, and an article the reader waits for.
+            ([Some(1000), Some(300)], true, false, 1),
+            ([Some(1000), Some(300)], false, true, 1),
+            // With a lead, bandwidth counts, so load alone decides.
+            ([Some(1000), Some(300)], false, false, 0),
+            // Similar speeds share the work.
+            ([Some(400), Some(300)], true, false, 0),
+            // A provider without samples still gets work.
+            ([None, Some(300)], true, false, 0),
+        ] {
+            let (client, servers) = paced_client(&corpus, paces).await;
+            let demand = Demand::read_ahead();
+            let _blocker = blocking.then(|| demand.block());
+            let body = client
+                .provider_stream_body_ramping(id, None, None, None, &demand, ramping)
+                .await
+                .unwrap();
+            assert_eq!(body.data, corpus.data);
+            assert_eq!(
+                servers[expected].body_commands(),
+                1,
+                "{paces:?} ramping={ramping} blocking={blocking}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn urgent_reads_use_a_slower_provider_when_the_fast_one_is_full() {
+        let corpus = Corpus::generate(1025, 3, 1024);
+        let (client, servers) = paced_client(&corpus, [Some(1000), Some(300)]).await;
+        let client = Arc::new(client);
+        let mut held = Vec::new();
+        for article in &corpus.articles[..2] {
+            let (arrived, release) = servers[1].hold_article(&article.message_id);
+            let (client, id) = (Arc::clone(&client), article.message_id.clone());
+            let read = tokio::spawn(async move {
+                let demand = Demand::read_ahead();
+                let _blocker = demand.block();
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(3), arrived)
+                .await
+                .expect("the fast provider gets the read")
+                .unwrap();
+            held.push((read, release));
+        }
+        let demand = Demand::read_ahead();
+        let _blocker = demand.block();
+        let id = &corpus.articles[2].message_id;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            client.provider_stream_body(id, None, None, None, &demand),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(servers[0].body_commands(), 1);
+        for (read, release) in held {
+            release.send(()).unwrap();
+            read.await.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]
