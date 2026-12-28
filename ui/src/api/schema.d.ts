@@ -480,6 +480,43 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/external-sab/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Current coordination state and per-SAB status. */
+        get: operations["get_external_sab_status"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/external-sab/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Checks that an external SABnzbd instance answers with its API key and returns its
+         *     version and configured NNTP servers. A masked key reuses the saved key for that `id`.
+         */
+        post: operations["post_external_sab_test"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/files": {
         parameters: {
             query?: never;
@@ -3877,6 +3914,129 @@ export interface components {
             name: string;
             title: string;
         };
+        ExternalSab: {
+            /**
+             * @description Pause configured external SABnzbd instances during uncached playback.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Format: int32
+             * @description Timed pause sent to SABnzbd (`set_pause`). SABnzbd auto-resumes if this process stops.
+             * @default 30
+             */
+            pause_duration_minutes: number;
+            /**
+             * Format: int32
+             * @description How often to extend the timed pause while playback continues.
+             * @default 25
+             */
+            pause_refresh_minutes: number;
+            /**
+             * Format: int32
+             * @description Seconds prefetch must stay inactive before restoring original SABnzbd connection counts.
+             * @default 120
+             */
+            prefetch_debounce_seconds: number;
+            /**
+             * @description Dynamically scale matching NNTP server connection counts down during active prefetch.
+             * @default false
+             */
+            rebalance_on_prefetch: boolean;
+            /**
+             * @description At most 16 external SABnzbd instances.
+             * @default []
+             */
+            servers: components["schemas"]["ExternalSabServer"][];
+            /**
+             * @description Skip pausing when open reads are being served entirely from the local cache.
+             * @default true
+             */
+            skip_when_cached: boolean;
+            /**
+             * Format: int32
+             * @description Seconds playback demand must hold before pausing SABnzbd.
+             * @default 2
+             */
+            start_debounce_seconds: number;
+            /**
+             * Format: int32
+             * @description Seconds playback demand must stay idle before resuming SABnzbd.
+             * @default 20
+             */
+            stop_debounce_seconds: number;
+            /**
+             * @description When Plex servers are configured, require an active playing or paused Plex session.
+             * @default true
+             */
+            verify_plex_sessions: boolean;
+        };
+        ExternalSabNntpServer: {
+            /** Format: int32 */
+            connections: number;
+            enabled: boolean;
+            host: string;
+            name: string;
+            /** Format: int32 */
+            priority: number;
+        };
+        ExternalSabRebalancedServer: {
+            /** Format: int32 */
+            active_connections: number;
+            host: string;
+            /** Format: int32 */
+            original_connections: number;
+            server_name: string;
+        };
+        ExternalSabServer: {
+            api_key: components["schemas"]["Secret"];
+            enabled?: boolean;
+            /** Format: uuid */
+            id?: string;
+            name: string;
+            pause_on_playback?: boolean;
+            /**
+             * Format: int32
+             * @description Percentage of each matching NNTP server's connections kept by SABnzbd during prefetch
+             *     (`10..=100`; `100` leaves this SABnzbd instance unchanged).
+             */
+            prefetch_connection_percent?: number;
+            /**
+             * Format: int32
+             * @description Lower bound when scaling a matching NNTP server down during prefetch.
+             */
+            prefetch_min_connections?: number;
+            url: string;
+        };
+        ExternalSabServerStatus: {
+            enabled: boolean;
+            /** Format: uuid */
+            id: string;
+            /** Format: int64 */
+            last_checked_ms?: number | null;
+            last_error?: string | null;
+            name: string;
+            paused_by_us: boolean;
+            rebalanced: components["schemas"]["ExternalSabRebalancedServer"][];
+        };
+        /** @enum {string} */
+        ExternalSabState: "idle" | "prefetching" | "playing";
+        ExternalSabStatus: {
+            active_playback: boolean;
+            active_prefetch: boolean;
+            enabled: boolean;
+            /** Format: int64 */
+            last_transition_ms?: number | null;
+            /** Format: int64 */
+            next_refresh_ms?: number | null;
+            servers: components["schemas"]["ExternalSabServerStatus"][];
+            state: components["schemas"]["ExternalSabState"];
+        };
+        ExternalSabTestResult: {
+            error?: string | null;
+            servers: components["schemas"]["ExternalSabNntpServer"][];
+            version?: string | null;
+        };
         FileDetails: {
             cache_available: boolean;
             cache_warning?: string | null;
@@ -4003,15 +4163,15 @@ export interface components {
              */
             par2: components["schemas"]["Par2Settings"];
             /**
-             * @description V1 size-based depth, or an explicit custom percentage.
-             * @default standard
-             */
-            sample_depth: components["schemas"]["HealthSampleDepth"];
-            /**
              * @description Rebuild missing articles from the release's PAR2 data. Applies after a restart.
              * @default false
              */
             par2_repair: boolean;
+            /**
+             * @description V1 size-based depth, or an explicit custom percentage.
+             * @default standard
+             */
+            sample_depth: components["schemas"]["HealthSampleDepth"];
             /**
              * @description What happens to a broken file not imported by an Arr.
              * @default delete
@@ -5814,31 +5974,6 @@ export interface components {
             workloads: components["schemas"]["WorkloadView"][];
             writer_error?: string | null;
         };
-        Par2Attempt: {
-            /** Format: int32 */
-            attempts: number;
-            /** Format: uuid */
-            id: string;
-            /** Format: uuid */
-            item: string;
-            /** Format: int64 */
-            next_attempt: number;
-            patch_articles: number;
-            /** Format: int64 */
-            patch_bytes: number;
-            reason?: string | null;
-            /**
-             * Format: int64
-             * @description Earliest new attempt for unchanged damage and settings after a terminal failure.
-             */
-            retry_after?: number | null;
-            state: string;
-            /** Format: int32 */
-            timeouts: number;
-            /** Format: int64 */
-            updated_at: number;
-            urgent: boolean;
-        };
         /**
          * @description What the current PAR2 set of a running repair still needs. It covers that set only;
          *     other sets of the same job can follow.
@@ -5863,6 +5998,31 @@ export interface components {
              *     ends. It does not say how many more rows are available.
              */
             selected_rows: number;
+        };
+        Par2Attempt: {
+            /** Format: int32 */
+            attempts: number;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            item: string;
+            /** Format: int64 */
+            next_attempt: number;
+            patch_articles: number;
+            /** Format: int64 */
+            patch_bytes: number;
+            reason?: string | null;
+            /**
+             * Format: int64
+             * @description Earliest new attempt for unchanged damage and settings after a terminal failure.
+             */
+            retry_after?: number | null;
+            state: string;
+            /** Format: int32 */
+            timeouts: number;
+            /** Format: int64 */
+            updated_at: number;
+            urgent: boolean;
         };
         /**
          * @description One private, writable S3-compatible destination. Everything is off by default, also
@@ -5967,6 +6127,21 @@ export interface components {
              */
             storage_used_bytes?: number | null;
         };
+        /**
+         * @description How far the current step of a running repair got. It covers this step of the current
+         *     PAR2 set only, never the whole job.
+         */
+        Par2Progress: {
+            completed: number;
+            /** @description Always above zero. */
+            total: number;
+            unit: components["schemas"]["Par2ProgressUnit"];
+        };
+        /**
+         * @description What a step of a running repair counts.
+         * @enum {string}
+         */
+        Par2ProgressUnit: "posted_files" | "slices" | "recovery_rows" | "input_slices" | "verified_files";
         Par2Settings: {
             /** @default false */
             enabled: boolean;
@@ -5986,21 +6161,6 @@ export interface components {
              */
             memory_mb: number;
         };
-        /**
-         * @description How far the current step of a running repair got. It covers this step of the current
-         *     PAR2 set only, never the whole job.
-         */
-        Par2Progress: {
-            completed: number;
-            /** @description Always above zero. */
-            total: number;
-            unit: components["schemas"]["Par2ProgressUnit"];
-        };
-        /**
-         * @description What a step of a running repair counts.
-         * @enum {string}
-         */
-        Par2ProgressUnit: "posted_files" | "slices" | "recovery_rows" | "input_slices" | "verified_files";
         Par2Status: {
             coverage?: components["schemas"]["RepairCoverage"] | null;
             enabled: boolean;
@@ -7068,7 +7228,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a28cc3-5443-7341-9038-56510755701b
+             * @default 01a2baed-3c12-7358-bc89-4383b3392fea
              */
             id: string;
             /**
@@ -8112,6 +8272,21 @@ export interface components {
              * @default []
              */
             experiments: string[];
+            /**
+             * @default {
+             *       "enabled": false,
+             *       "pause_duration_minutes": 30,
+             *       "pause_refresh_minutes": 25,
+             *       "prefetch_debounce_seconds": 120,
+             *       "rebalance_on_prefetch": false,
+             *       "servers": [],
+             *       "skip_when_cached": true,
+             *       "start_debounce_seconds": 2,
+             *       "stop_debounce_seconds": 20,
+             *       "verify_plex_sessions": true
+             *     }
+             */
+            external_sab: components["schemas"]["ExternalSab"];
             /**
              * @default {
              *       "auto_repair": true,
@@ -9928,6 +10103,56 @@ export interface operations {
                 };
                 content: {
                     "text/event-stream": string;
+                };
+            };
+        };
+    };
+    get_external_sab_status: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalSabStatus"];
+                };
+            };
+        };
+    };
+    post_external_sab_test: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExternalSabServer"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ExternalSabTestResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };
