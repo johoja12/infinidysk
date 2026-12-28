@@ -20,6 +20,24 @@ const MAX_PLAYBACK_RUNWAY: u64 = LOOKAHEAD - 8 * BLOCK;
 pub(super) struct PlaybackPosition {
     pub offset: u64,
     pub read_ahead_bytes: u64,
+    pub buffered: bool,
+}
+impl PlaybackPosition {
+    pub(super) fn ahead(self, size: u64, coverage: &[Coverage], full_file: bool) -> Option<u64> {
+        if self.buffered {
+            // An old cursor can extend a published buffer. A cold or
+            // unverified old range belongs to ordinary queue work.
+            coverage
+                .iter()
+                .any(|range| range.start <= self.offset && self.offset <= range.end)
+                .then(|| ahead(self.offset, size, coverage))
+                .flatten()
+        } else if full_file {
+            full_file_ahead(self.offset, self.read_ahead_bytes, size, coverage)
+        } else {
+            ahead(self.offset, size, coverage)
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -176,7 +194,7 @@ impl Lead {
             }
             if let Some((size, ranges)) = coverage
                 && let Some(&position) = positions.get(&(id, size))
-                && let Some(offset) = ahead(position.offset, size, &ranges)
+                && let Some(offset) = position.ahead(size, &ranges, false)
             {
                 self.snapshot
                     .frontiers
