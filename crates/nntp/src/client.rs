@@ -246,6 +246,12 @@ enum CircuitRank {
     Open,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum WarmCoverageRank {
+    Ordinary,
+    Poor,
+}
+
 /// Lower first. Priority always wins, including when only a fallback has spare capacity.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Preference {
@@ -255,7 +261,7 @@ struct Preference {
     demoted: bool,
     probe_not_due: bool,
     saturated: bool,
-    poor_warm_coverage: bool,
+    warm_coverage: WarmCoverageRank,
     primary_load: usize,
     fallback_load: usize,
 }
@@ -351,7 +357,11 @@ impl Entry {
             saturated,
             // Prefer available peers whose recent warming requests found articles.
             // Keep low-coverage providers eligible for fallback in the same level.
-            poor_warm_coverage: workload == Workload::Warm && self.stats.poor_warm_coverage(),
+            warm_coverage: if workload == Workload::Warm && self.stats.poor_warm_coverage() {
+                WarmCoverageRank::Poor
+            } else {
+                WarmCoverageRank::Ordinary
+            },
             primary_load,
             fallback_load,
         }
