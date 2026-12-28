@@ -2704,6 +2704,14 @@ async fn library_staging(db: &Db) {
             .await
             .expect("atomic publication")
     );
+    db.catalogue_scan_clear(root, &run.worker)
+        .await
+        .expect("a stale worker clears nothing");
+    assert_eq!(db.catalogue_scans().await.expect("stages").len(), 1);
+    db.catalogue_scan_clear(root, &resumed.worker)
+        .await
+        .expect("clear");
+    assert_eq!(db.catalogue_scans().await.expect("stages").len(), 0);
     assert_eq!(
         db.catalogue_links(Some(root), None, None, false, "", 10)
             .await
@@ -3195,6 +3203,154 @@ fn remove_set(path: &std::path::Path) {
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
     }
+}
+
+/// The startup import check stamps every imported folder again. With nothing left to
+/// stamp it must not queue for, or hold, SQLite's only write lock.
+#[tokio::test]
+async fn stamping_folders_that_have_a_job_takes_no_write_lock() {
+    use sqlx::ConnectOptions as _;
+    let path = temp_sqlite();
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("connect");
+    let root = db.item(ItemId::CONTENT).await.expect("root").expect("root");
+    let dirs: Vec<Item> = (0..1200)
+        .map(|n| Item::child(&root, &format!("job-{n}"), ItemKind::Directory).expect("dir"))
+        .collect();
+    db.insert(&dirs, &[]).await.expect("insert");
+    let stamps: Vec<_> = dirs
+        .iter()
+        .map(|dir| (dir.path.clone(), JobId::new()))
+        .collect();
+    assert_eq!(db.stamp_jobs(&stamps).await.expect("first run"), 1200);
+
+    let mut other = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&path)
+        .connect()
+        .await
+        .expect("second connection");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut other)
+        .await
+        .expect("hold the write lock");
+    let again = tokio::time::timeout(std::time::Duration::from_secs(5), db.stamp_jobs(&stamps))
+        .await
+        .expect("does not wait for the writer")
+        .expect("second run");
+    assert_eq!(again, 0);
+    sqlx::query("ROLLBACK")
+        .execute(&mut other)
+        .await
+        .expect("release");
+    drop(other);
+    db.close().await;
+    remove_set(&path);
+}
+
+/// Publishing a scan touches only the links that changed, and a generation that was
+/// published but not cleared is never resumed.
+#[tokio::test]
+async fn publishing_a_library_scan_keeps_unchanged_links_in_place() {
+    use infinidysk_db::catalogue::Link;
+    use infinidysk_db::library_scan::Batch;
+    let path = temp_sqlite();
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("connect");
+    let root = "/publish-fixture";
+    let link = |name: &str, hash: &str| Link {
+        root: root.into(),
+        path: format!("{root}/{name}"),
+        relative_path: name.into(),
+        group_name: String::new(),
+        item_id: uuid::Uuid::from_u128(7),
+        pointer_hash: hash.into(),
+        link_kind: 1,
+        video: 1,
+    };
+    let before = [link("a", "1"), link("b", "1"), link("c", "1")];
+    db.catalogue_replace(root, "scope", &before, 1, 0)
+        .await
+        .expect("old snapshot");
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("inspect");
+    let rows = || async {
+        sqlx::query_as::<_, (String, i64)>("SELECT relative_path, rowid FROM library_links")
+            .fetch_all(&pool)
+            .await
+            .expect("rows")
+            .into_iter()
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    let old_rows = rows().await;
+    // A trigger counts the rows a publication writes.
+    sqlx::raw_sql(
+        "CREATE TABLE writes(n INTEGER); \
+         CREATE TRIGGER count_ins AFTER INSERT ON library_links BEGIN INSERT INTO writes VALUES(1); END; \
+         CREATE TRIGGER count_del AFTER DELETE ON library_links BEGIN INSERT INTO writes VALUES(1); END;",
+    )
+    .execute(&pool)
+    .await
+    .expect("triggers");
+
+    // "a" is unchanged, "b" points elsewhere, "c" is gone and "d" is new.
+    let after = vec![link("a", "1"), link("b", "2"), link("d", "1")];
+    let run = db
+        .catalogue_scan_claim(root, "scope", uuid::Uuid::new_v4(), ("1", "2"), 1)
+        .await
+        .expect("claim");
+    db.catalogue_scan_checkpoint(
+        root,
+        &run.worker,
+        &Batch {
+            directory: root.into(),
+            seen: after.iter().map(|l| l.path.clone()).collect(),
+            directories: vec![],
+            links: after.clone(),
+            complete: true,
+        },
+    )
+    .await
+    .expect("checkpoint");
+    assert!(
+        db.catalogue_scan_publish(root, "scope", &run.worker, 2)
+            .await
+            .expect("publish")
+    );
+    assert_eq!(
+        db.catalogue_links(Some(root), None, None, false, "", 10)
+            .await
+            .expect("new snapshot"),
+        after
+    );
+    assert_eq!(rows().await["a"], old_rows["a"]);
+    let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM writes")
+        .fetch_one(&pool)
+        .await
+        .expect("writes");
+    assert_eq!(writes, 4, "two rows out, two rows in");
+
+    // A restart before the clear: the next claim starts over.
+    let next = db
+        .catalogue_scan_claim(root, "scope", uuid::Uuid::new_v4(), ("1", "2"), 2)
+        .await
+        .expect("claim after publication");
+    assert_eq!((next.visited, next.generation), (0, 2));
+    db.catalogue_scan_clear(root, &run.worker)
+        .await
+        .expect("late clear");
+    assert!(
+        db.catalogue_scan_directory(root, &next.worker)
+            .await
+            .expect("directory")
+            .is_some(),
+        "a late clear leaves the new generation alone"
+    );
+    pool.close().await;
+    db.close().await;
+    remove_set(&path);
 }
 
 async fn legacy_source_retirement(db: &Db) {
