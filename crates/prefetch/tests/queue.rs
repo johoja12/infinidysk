@@ -1152,6 +1152,55 @@ async fn playback_full_file_warm_extends_the_contiguous_lead_before_verifying_th
 }
 
 #[tokio::test]
+async fn idle_warming_keeps_the_lead_between_buffered_playback_reads() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 48, 1024 * 1024, 32).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    for block in 4..7 {
+        let offset = block * BLOCK_BYTES;
+        assert!(
+            cache
+                .put(
+                    &lease,
+                    block as u64,
+                    bytes::Bytes::copy_from_slice(&corpus.data[offset..offset + BLOCK_BYTES]),
+                )
+                .await
+                .unwrap()
+        );
+    }
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let mut reader = vfs
+        .open(
+            &Node::Item(item),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reader.seek(SeekFrom::Start(4 * BLOCK)).await.unwrap();
+    reader.read_exact(&mut vec![0; BLOCK_BYTES]).await.unwrap();
+    drop(reader);
+
+    // The receiving player still has buffered data after the origin handle closes.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    assert!(queue.tick(&settings()).await.unwrap());
+
+    assert!(cache.get(&lease, 7).await.is_some());
+    assert!(cache.get(&lease, 0).await.is_none());
+    assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
+}
+
+#[tokio::test]
 async fn full_file_warm_bridges_a_nearby_hole_to_extend_contiguous_playback() {
     let t = Temp::new();
     let (vfs, item, cache, corpus, _server, _) =

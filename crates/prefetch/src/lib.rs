@@ -49,6 +49,9 @@ const MAX_LEAD_WARM_BLOCKS: u64 = lead::LOOKAHEAD / BLOCK;
 const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
+// A buffered client can keep playing for tens of seconds after its origin
+// handle closes. Keep its cursor for idle warming without holding shared mode.
+const IDLE_LEAD_GRACE: Duration = Duration::from_secs(45);
 const LEAD_WARM_BLOCKS: u64 = 8;
 const MAX_LEAD_TURNS: usize = 3;
 /// Blocks a lead turn may write at once while it keeps reading. The default
@@ -1109,8 +1112,8 @@ impl Queue {
                 .into_iter()
                 .filter(|s| !demand.bulk(&s.client, s.item, now))
                 .collect();
-            // Keep a bounded shared turn through the same reopen grace used
-            // for its cursor, so a new handle cannot cancel it as an idle turn.
+            // Keep a bounded shared turn through short reopens, so a new handle
+            // cannot cancel it as an idle turn.
             let reopening = kept.is_empty()
                 && self
                     .vfs
@@ -1160,21 +1163,33 @@ impl Queue {
     }
 
     fn playback_positions(&self) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
-        self.reader_positions(false)
+        self.reader_positions(false, PLAYBACK_REOPEN_GRACE)
     }
 
     /// Where this file is being read. Playback wins over a bulk transfer, but a bulk
     /// transfer still has a cursor: without one its full-file job would restart its
     /// sweep at the first unverified block, far behind the reader.
-    fn cursor(&self, item: ItemId, size: u64) -> Option<lead::PlaybackPosition> {
+    fn cursor(
+        &self,
+        item: ItemId,
+        size: u64,
+        lead_grace: Duration,
+    ) -> Option<lead::PlaybackPosition> {
         let key = (item, size);
-        self.playback_positions()
+        self.reader_positions(false, lead_grace)
             .remove(&key)
-            .or_else(|| self.reader_positions(true).remove(&key))
+            .or_else(|| {
+                self.reader_positions(true, PLAYBACK_REOPEN_GRACE)
+                    .remove(&key)
+            })
     }
 
     /// Earliest position per file, of either playback readers or bulk transfers.
-    fn reader_positions(&self, bulk: bool) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
+    fn reader_positions(
+        &self,
+        bulk: bool,
+        reopen_grace: Duration,
+    ) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
         let reads = self.vfs.sessions().open();
         let demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
@@ -1188,6 +1203,7 @@ impl Queue {
                 let current = lead::PlaybackPosition {
                     offset: position,
                     read_ahead_bytes: read.watch().budget(),
+                    buffered: false,
                 };
                 let earliest = positions.entry((read.item, read.size)).or_insert(current);
                 if (current.offset, std::cmp::Reverse(current.read_ahead_bytes))
@@ -1200,19 +1216,16 @@ impl Queue {
                 }
             }
         }
-        // Short WebDAV range reopens should not send the warmer back to the
-        // beginning. Current handles always win over previously closed ones.
-        for read in self
-            .vfs
-            .sessions()
-            .recently_closed_playback(PLAYBACK_REOPEN_GRACE)
-        {
+        // Keep the last cursor between reads. An open handle always wins over
+        // a previously closed one.
+        for read in self.vfs.sessions().recently_closed_playback(reopen_grace) {
             if Self::resumable(&read) && demand.bulk(&read.client, read.item, now) == bulk {
                 positions
                     .entry((read.item, read.size))
                     .or_insert(lead::PlaybackPosition {
                         offset: read.position,
                         read_ahead_bytes: 0,
+                        buffered: reopen_grace == IDLE_LEAD_GRACE,
                     });
             }
         }
@@ -1282,7 +1295,12 @@ impl Queue {
         }
         settings.validate()?;
         let now = now_ms();
-        let positions = self.playback_positions();
+        let lead_grace = if mode == WarmingMode::Idle {
+            IDLE_LEAD_GRACE
+        } else {
+            PLAYBACK_REOPEN_GRACE
+        };
+        let positions = self.reader_positions(false, lead_grace);
         let mut permitted_leads = HashSet::new();
         if mode == WarmingMode::Held {
             for &(item, _) in positions.keys() {
@@ -1337,9 +1355,12 @@ impl Queue {
                 dirty |= compact_pending_gaps(&mut next.jobs, now);
             }
             let priority = select_lead_job(
-                next.jobs.iter().filter(|job| {
-                    mode != WarmingMode::Held
-                        || (full_file_warm(job) && permitted_leads.contains(&ItemId(job.item)))
+                next.jobs.iter().filter(|job| match mode {
+                    WarmingMode::Idle => full_file_warm(job),
+                    WarmingMode::Held => {
+                        full_file_warm(job) && permitted_leads.contains(&ItemId(job.item))
+                    }
+                    WarmingMode::Shared(_) => true,
                 }),
                 now,
                 &snapshot.frontiers,
@@ -1420,23 +1441,11 @@ impl Queue {
         let mut offset = job.offset;
         let full_file = full_file_warm(&job);
         let live_frontier = (next_turn.is_none() || full_file)
-            .then(|| self.cursor(ItemId(job.item), job.size))
+            .then(|| self.cursor(ItemId(job.item), job.size, lead_grace))
             .flatten();
-        let ahead_offset = |position: lead::PlaybackPosition, coverage: &[_]| {
-            if full_file {
-                lead::full_file_ahead(
-                    position.offset,
-                    position.read_ahead_bytes,
-                    job.size,
-                    coverage,
-                )
-            } else {
-                lead::ahead(position.offset, job.size, coverage)
-            }
-        };
         let serving_lead = if let Some(position) = live_frontier
             && let Ok(coverage) = cache.coverage(&key).await
-            && let Some(frontier) = ahead_offset(position, &coverage)
+            && let Some(frontier) = position.ahead(job.size, &coverage, full_file)
             && can_extend_lead(&job, frontier)
         {
             offset = frontier;
@@ -2629,6 +2638,7 @@ mod scheduling_tests {
             lead::PlaybackPosition {
                 offset: BLOCK,
                 read_ahead_bytes: 0,
+                buffered: false,
             },
         )]);
         let jobs = [unrelated, playing];
@@ -3083,7 +3093,9 @@ mod bulk_cursor_tests {
             "warming need not yield"
         );
         assert_eq!(
-            queue.cursor(item.id, size).map(|p| p.offset),
+            queue
+                .cursor(item.id, size, PLAYBACK_REOPEN_GRACE)
+                .map(|p| p.offset),
             Some(size / 2 + 1),
             "its own full-file job still extends from the reader"
         );
