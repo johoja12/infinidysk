@@ -330,7 +330,7 @@ async fn equivalent_requests_share_one_pending_job_across_intents() {
         scope: &scope,
     });
     let (first, second) = tokio::join!(automatic, enqueue(&queue, &item));
-    assert_eq!(first.unwrap().id, second.id);
+    assert_eq!(first.unwrap().unwrap().id, second.id);
 
     queue.control(second.id, Operation::Pause).await.unwrap();
     assert_eq!(enqueue(&queue, &item).await.id, second.id);
