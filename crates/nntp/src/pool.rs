@@ -4928,9 +4928,11 @@ async fn run_loop(mut state: WorkerRun) {
             }
             // A missing article says nothing about the size of the others.
             if !matches!(result, Err(Error::NotFound | Error::Status { .. })) {
-                pipeline
-                    .pace
-                    .delivered(state.conn.consumed() - before, from.elapsed());
+                let (bytes, took) = (state.conn.consumed() - before, from.elapsed());
+                pipeline.pace.delivered(bytes, took);
+                if let Some(stats) = &request.tag.stats {
+                    stats.transferred(bytes, took);
+                }
             }
         } else if idle_wire {
             // A STAT is not measured, and must not hold back the next one either.

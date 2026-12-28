@@ -49,11 +49,43 @@ pub(crate) struct Stats {
     latency: [[AtomicU64; LATENCY_BUCKETS]; WORKLOADS],
     connect_failures: AtomicU64,
     trips: AtomicU64,
+    /// Recent transfer time on one connection, in nanoseconds per KiB. Zero: not measured.
+    pace: AtomicU64,
     /// Last warning and warnings held back since, by reply code (`None`: malformed).
     unexpected: Mutex<HashMap<Option<u16>, (Instant, u64)>>,
 }
 
 impl Stats {
+    /// Replies shorter than this say little about the transfer rate.
+    const MIN_PACE_BYTES: u64 = 64 * 1024;
+    /// Weight of the past in [`pace`](Self::pace): many connections report to one average,
+    /// and a new connection's first transfers are slower than its later ones.
+    const PACE_SAMPLES: u64 = 16;
+
+    /// One body took `took` to arrive after its status line.
+    pub(crate) fn transferred(&self, bytes: u64, took: Duration) {
+        if bytes < Self::MIN_PACE_BYTES {
+            return;
+        }
+        let nanos = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX);
+        let sample = (nanos / (bytes / 1024)).max(1);
+        // A lost race drops one sample of many.
+        let old = self.pace.load(Ordering::Relaxed);
+        let new = if old == 0 {
+            sample
+        } else {
+            (old.saturating_mul(Self::PACE_SAMPLES - 1)
+                .saturating_add(sample))
+                / Self::PACE_SAMPLES
+        };
+        self.pace.store(new.max(1), Ordering::Relaxed);
+    }
+
+    /// Recent transfer time on one connection, in nanoseconds per KiB.
+    pub(crate) fn pace(&self) -> Option<u64> {
+        Some(self.pace.load(Ordering::Relaxed)).filter(|&pace| pace > 0)
+    }
+
     pub(crate) fn record(&self, workload: Workload, outcome: Outcome, bytes: u32, took: Duration) {
         let w = workload as usize;
         self.attempts[w][outcome.index()].fetch_add(1, Ordering::Relaxed);
@@ -234,6 +266,21 @@ pub(crate) fn outcome(error: &Error) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pace_smooths_transfers_and_ignores_short_replies() {
+        let stats = Stats::default();
+        stats.transferred(1024, Duration::from_secs(1));
+        assert_eq!(stats.pace(), None, "too short to measure");
+        stats.transferred(1_000 * 1024, Duration::from_secs(1));
+        assert_eq!(stats.pace(), Some(1_000_000));
+        stats.transferred(1_000 * 1024, Duration::from_millis(200));
+        assert_eq!(
+            stats.pace(),
+            Some(950_000),
+            "one transfer moves it a little"
+        );
+    }
 
     #[test]
     fn unexpected_replies_are_logged_once_an_hour_per_code() {
