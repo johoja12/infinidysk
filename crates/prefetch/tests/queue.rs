@@ -1201,6 +1201,87 @@ async fn idle_warming_keeps_the_lead_between_buffered_playback_reads() {
 }
 
 #[tokio::test]
+async fn unrelated_warming_gets_one_block_while_playback_builds_its_lead() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 40, 1024 * 1024, 32).await;
+    let parent = vfs.db().item(item.parent.unwrap()).await.unwrap().unwrap();
+    let mut other = Item::child(&parent, "other-file.mkv", ItemKind::NzbFile).unwrap();
+    other.size = item.size;
+    let other_blob = BlobId::new();
+    other.meta_blob = Some(other_blob);
+    let metadata = vfs
+        .db()
+        .blob(item.meta_blob.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    vfs.db()
+        .insert(&[other.clone()], &[(other_blob, &metadata)])
+        .await
+        .unwrap();
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    assert!(
+        cache
+            .put(
+                &lease,
+                0,
+                bytes::Bytes::copy_from_slice(&corpus.data[..BLOCK_BYTES])
+            )
+            .await
+            .unwrap()
+    );
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    queue
+        .enqueue_automatic(Automatic {
+            item: item.id,
+            ranges: &[Range {
+                start: 0,
+                end: key.size(),
+            }],
+            priority: 90,
+            intent: Uuid::new_v4(),
+            revision: key.revision(),
+            scope: &"a".repeat(64),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let unrelated = enqueue(&queue, &other).await;
+    let mut reader = vfs
+        .open(
+            &Node::Item(item),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reader.read_exact(&mut [0]).await.unwrap();
+
+    for block in 1..=3 {
+        assert!(queue.tick(&settings()).await.unwrap());
+        assert!(cache.get(&lease, block).await.is_some());
+    }
+    assert!(queue.tick_window(&settings()).await.unwrap());
+    let status = queue.status().await;
+    let job = status
+        .jobs
+        .iter()
+        .find(|job| job.id == unrelated.id)
+        .unwrap();
+    assert_eq!(job.verified_bytes, BLOCK);
+    assert!(queue.tick(&settings()).await.unwrap());
+    assert!(cache.get(&lease, 4).await.is_some());
+}
+
+#[tokio::test]
 async fn full_file_warm_bridges_a_nearby_hole_to_extend_contiguous_playback() {
     let t = Temp::new();
     let (vfs, item, cache, corpus, _server, _) =

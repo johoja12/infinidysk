@@ -42,10 +42,11 @@ const LEAD_WARM_ARTICLES: usize = 32;
 const EXPANDED_LEAD_WARM_ARTICLES: usize = 64;
 const EXPANDED_LEAD_WARM_BLOCKS: u64 = 16;
 // The shared provider budget bounds article concurrency. Bound the byte
-// range separately so the largest turn fits one playback lookahead.
+// range separately from the playback lead target.
 const LARGE_LEAD_WARM_ARTICLES: usize = 128;
 const LARGE_LEAD_WARM_BLOCKS: u64 = 32;
-const MAX_LEAD_WARM_BLOCKS: u64 = lead::LOOKAHEAD / BLOCK;
+const MAX_LEAD_WARM_BLOCKS: u64 = 64;
+const SHORT_PLAYBACK_LEAD: u64 = MAX_LEAD_WARM_BLOCKS * BLOCK;
 const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
@@ -1317,7 +1318,7 @@ impl Queue {
         }
         let mut lead = self.lead.lock().await;
         let snapshot = lead.refresh(&self.db, &self.vfs, &positions).await;
-        let selected = {
+        let (selected, short_lead) = {
             let mut current = self.lock_ledger().await?;
             if current.paused {
                 return Ok(false);
@@ -1365,35 +1366,38 @@ impl Queue {
                 now,
                 &snapshot.frontiers,
                 &positions,
-                if mode == WarmingMode::Held {
+            );
+            let short_lead = priority
+                .filter(|(_, distance)| *distance < SHORT_PLAYBACK_LEAD)
+                .map(|(job, _)| job.id);
+            let job = priority
+                .filter(|_| {
                     // The regular rotation cannot do source work during a hold.
-                    0
-                } else {
-                    self.lead_turns.load(Ordering::Relaxed)
-                },
-            );
-            let job = priority.map_or_else(
-                || {
-                    if mode == WarmingMode::Held {
-                        return None;
-                    }
-                    select_job(
-                        &next.jobs,
-                        now,
-                        &snapshot.protected,
-                        self.automatic_turn.load(Ordering::Relaxed),
-                        self.last_turn_manual.load(Ordering::Relaxed),
-                    )
-                    .map(|(job, turn)| (job.clone(), Some(turn)))
-                },
-                |job| Some((job.clone(), None)),
-            );
+                    mode == WarmingMode::Held
+                        || self.lead_turns.load(Ordering::Relaxed) < MAX_LEAD_TURNS
+                })
+                .map_or_else(
+                    || {
+                        if mode == WarmingMode::Held {
+                            return None;
+                        }
+                        select_job(
+                            &next.jobs,
+                            now,
+                            &snapshot.protected,
+                            self.automatic_turn.load(Ordering::Relaxed),
+                            self.last_turn_manual.load(Ordering::Relaxed),
+                        )
+                        .map(|(job, turn)| (job.clone(), Some(turn)))
+                    },
+                    |(job, _)| Some((job.clone(), None)),
+                );
             if dirty {
                 self.save(&mut current, next).await?;
             }
             self.needs_gap_compaction.store(false, Ordering::Relaxed);
             drop(current);
-            job
+            (job, short_lead)
         };
         let Some((mut job, next_turn)) = selected else {
             return Ok(false);
@@ -1496,6 +1500,13 @@ impl Queue {
         if self.warming_interrupted(mode, active_lead, &hold) || hold.load(Ordering::Relaxed) {
             return Ok(false);
         }
+        // Keep the fairness turn, but don't spend a whole source window on
+        // unrelated work while playback has only a short cache lead.
+        let blocks = if short_lead.is_some_and(|lead_job| lead_job != job.id) {
+            1
+        } else {
+            blocks
+        };
         let (shared_window, blocks) = match mode {
             WarmingMode::Held => return Ok(false),
             WarmingMode::Shared(window) => {
@@ -2077,7 +2088,7 @@ impl Rolling {
     fn follows(&mut self, position: u64, offset: u64) -> bool {
         let follows = position.saturating_add(BLOCK) >= self.cursor
             && position < offset.saturating_add(self.step())
-            && offset <= position.saturating_add(2 * lead::LOOKAHEAD);
+            && offset <= position.saturating_add(2 * SHORT_PLAYBACK_LEAD);
         self.cursor = position;
         follows
     }
@@ -2173,11 +2184,7 @@ fn select_lead_job<'a>(
     now: i64,
     frontiers: &HashMap<ItemId, lead::Frontier>,
     positions: &HashMap<(ItemId, u64), lead::PlaybackPosition>,
-    lead_turns: usize,
-) -> Option<&'a Job> {
-    if lead_turns >= MAX_LEAD_TURNS {
-        return None;
-    }
+) -> Option<(&'a Job, u64)> {
     jobs.filter(|job| runnable(job, now))
         .filter_map(|job| {
             let item = ItemId(job.item);
@@ -2195,7 +2202,6 @@ fn select_lead_job<'a>(
                 job.id,
             )
         })
-        .map(|(job, _)| job)
 }
 
 fn select_job<'a>(
@@ -2620,7 +2626,7 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn thin_playback_lead_gets_a_bounded_burst_before_normal_rotation() {
+    fn thin_playback_lead_beats_queue_priority() {
         let unrelated = job(Family::Plex, 100, 1);
         let mut playing = job(Family::Plex, 10, 2);
         playing.automatic_scope = None;
@@ -2642,19 +2648,18 @@ mod scheduling_tests {
             },
         )]);
         let jobs = [unrelated, playing];
-        let selected =
-            |turn| select_lead_job(jobs.iter(), 10, &frontiers, &positions, turn).map(|j| j.id);
-        for turn in 0..MAX_LEAD_TURNS {
-            assert_eq!(selected(turn), Some(jobs[1].id));
-        }
-        assert_eq!(selected(MAX_LEAD_TURNS), None);
+        assert_eq!(
+            select_lead_job(jobs.iter(), 10, &frontiers, &positions)
+                .map(|(job, distance)| (job.id, distance)),
+            Some((jobs[1].id, BLOCK))
+        );
         assert_eq!(
             select_job(&jobs, 10, &HashSet::new(), 0, true).map(|(j, _)| j.id),
             Some(jobs[0].id)
         );
-        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &HashMap::new(), 0).is_none());
+        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &HashMap::new()).is_none());
         frontiers.get_mut(&item).unwrap().offset = 3 * BLOCK;
-        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &positions, 0).is_none());
+        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &positions).is_none());
     }
 
     #[test]
