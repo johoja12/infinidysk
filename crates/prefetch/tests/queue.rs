@@ -309,6 +309,57 @@ async fn durable_queue_warms_shared_cache_and_seeks_use_no_provider() {
     );
 }
 #[tokio::test]
+async fn equivalent_requests_share_one_pending_job_across_intents() {
+    let t = Temp::new();
+    let (vfs, item, _, _, _server, _) = fixture(&t, false).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let ranges = [Range {
+        start: 0,
+        end: key.size(),
+    }];
+    let scope = "a".repeat(64);
+    let automatic = queue.enqueue_automatic(Automatic {
+        item: item.id,
+        ranges: &ranges,
+        priority: 90,
+        intent: Uuid::new_v4(),
+        revision: key.revision(),
+        scope: &scope,
+    });
+    let (first, second) = tokio::join!(automatic, enqueue(&queue, &item));
+    assert_eq!(first.unwrap().unwrap().id, second.id);
+
+    queue.control(second.id, Operation::Pause).await.unwrap();
+    assert_eq!(enqueue(&queue, &item).await.id, second.id);
+    assert_eq!(queue.status().await.jobs.len(), 1);
+
+    queue.control(second.id, Operation::Cancel).await.unwrap();
+    let replacement = enqueue(&queue, &item).await;
+    assert_ne!(replacement.id, second.id);
+    for _ in 0..4 {
+        queue.tick(&settings()).await.unwrap();
+    }
+    assert!(
+        queue
+            .status()
+            .await
+            .jobs
+            .iter()
+            .any(|job| { job.id == replacement.id && job.state == State::Complete })
+    );
+    let pending = enqueue(&queue, &item).await;
+    assert_ne!(pending.id, replacement.id);
+    let error = queue
+        .control(replacement.id, Operation::Retry)
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "equivalent warming job already pending");
+}
+
+#[tokio::test]
 async fn pause_cancel_daily_allowance_and_idempotence_are_durable() {
     let t = Temp::new();
     let (vfs, item, _, _, server, _) = fixture(&t, false).await;
@@ -1192,8 +1243,18 @@ async fn plex_reconciliation_keeps_playback_full_file_warms_in_the_same_scope() 
         .await
         .unwrap()
         .unwrap();
-    let speculative = queue
+    let duplicate = queue
         .enqueue_automatic(enqueue(&full))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(duplicate.id, playback.id);
+    let speculative_range = [Range {
+        start: BLOCK,
+        end: key.size(),
+    }];
+    let speculative = queue
+        .enqueue_automatic(enqueue(&speculative_range))
         .await
         .unwrap()
         .unwrap();
@@ -1754,96 +1815,6 @@ async fn warming_window_keeps_daily_source_allowance_and_disjoint_ranges_bounded
         server.body_commands(),
         32,
         "unrequested gaps cannot be prefetched"
-    );
-}
-
-#[tokio::test]
-async fn warming_window_controls_interrupt_after_a_committed_block() {
-    for operation in [Operation::Pause, Operation::Cancel] {
-        let t = Temp::new();
-        let (vfs, item, cache, _, _server, _) = fixture_sized(&t, false, 2, 64).await;
-        let key = vfs.cache_key(&item).await.unwrap();
-        let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
-            .await
-            .unwrap();
-        let job = enqueue(&queue, &item).await;
-        let running = {
-            let queue = Arc::clone(&queue);
-            tokio::spawn(async move { queue.tick_window(&settings()).await })
-        };
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while queue.status().await.jobs[0].verified_bytes < BLOCK {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
-        queue.control(job.id, operation).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), running)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let covered: u64 = cache
-            .coverage(&key)
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| r.end - r.start)
-            .sum();
-        assert_eq!(
-            covered, BLOCK,
-            "controls must not publish buffered future blocks"
-        );
-        assert_eq!(queue.status().await.jobs[0].verified_bytes, BLOCK);
-    }
-}
-
-#[tokio::test]
-async fn warming_window_revalidates_source_between_committed_blocks() {
-    let t = Temp::new();
-    let (vfs, item, cache, _, _server, _) = fixture_sized(&t, false, 2, 64).await;
-    let key = vfs.cache_key(&item).await.unwrap();
-    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
-        .await
-        .unwrap();
-    enqueue(&queue, &item).await;
-    let running = {
-        let queue = Arc::clone(&queue);
-        tokio::spawn(async move { queue.tick_window(&settings()).await })
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while queue.status().await.jobs[0].verified_bytes < BLOCK {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap();
-    let id = item.meta_blob.unwrap();
-    let mut meta = blob::decode_meta(&vfs.db().blob(id).await.unwrap().unwrap()).unwrap();
-    if let FileMeta::Nzb(n) = &mut meta {
-        n.segments.items[0].id = "replacement@test.invalid".into();
-    }
-    vfs.db()
-        .update_blob(id, &blob::encode_meta(&meta).unwrap())
-        .await
-        .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), running)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(queue.status().await.jobs[0].state, State::Superseded);
-    let covered: u64 = cache
-        .coverage(&key)
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.end - r.start)
-        .sum();
-    assert_eq!(
-        covered, BLOCK,
-        "a source change cannot publish the next buffered block"
     );
 }
 

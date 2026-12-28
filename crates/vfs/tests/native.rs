@@ -594,3 +594,60 @@ async fn repeated_seeks_to_the_current_position_preserve_a_complete_cache_fill()
         "a new providerless VFS must use the persisted block"
     );
 }
+
+/// Reads three articles of the first block, then blocks on a stalled fourth while
+/// `published` lands in the cache. Returns the rest of the read and how long it took.
+async fn read_past_a_stall(stall: Duration, published: fn(&Corpus) -> Vec<u8>) -> (bool, Duration) {
+    const ARTICLE: usize = 256 * 1024;
+    let t = Temp::new();
+    let (vfs, node, cache, corpus, server) = fixture(&t, false).await;
+    // Every request stalls, so a second copy of the article cannot end the wait.
+    server.stall_article(&corpus.articles[3].message_id, 100, stall);
+    let mut reader = vfs
+        .open(&node, origin(Delivery::WebDav))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut bytes = vec![0; 3 * ARTICLE];
+    reader.read_exact(&mut bytes).await.unwrap();
+    let Node::Item(item) = &node else {
+        unreachable!("the fixture is an item")
+    };
+    let lease = cache.lease(vfs.cache_key(item).await.unwrap()).unwrap();
+    assert!(
+        cache
+            .put(&lease, 0, published(&corpus).into())
+            .await
+            .unwrap()
+    );
+    let started = std::time::Instant::now();
+    let mut rest = vec![0; corpus.data.len() - bytes.len()];
+    tokio::time::timeout(Duration::from_secs(20), reader.read_exact(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    bytes.extend(rest);
+    (bytes == corpus.data, started.elapsed())
+}
+
+#[tokio::test]
+async fn playback_leaves_a_stalled_article_for_a_block_published_meanwhile() {
+    let (intact, took) = read_past_a_stall(Duration::from_secs(30), |corpus| {
+        corpus.data[..usize::try_from(BLOCK).unwrap()].to_vec()
+    })
+    .await;
+    assert!(intact);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+#[tokio::test]
+async fn playback_never_continues_from_a_cached_copy_that_differs() {
+    let (intact, took) = read_past_a_stall(Duration::from_millis(900), |corpus| {
+        let mut other = corpus.data[..usize::try_from(BLOCK).unwrap()].to_vec();
+        other[0] ^= 1;
+        other
+    })
+    .await;
+    assert!(intact, "the read must finish from the source it started on");
+    assert!(took >= Duration::from_millis(500), "{took:?}");
+}
