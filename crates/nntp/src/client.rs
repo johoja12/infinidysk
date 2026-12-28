@@ -247,6 +247,12 @@ enum CircuitRank {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum WarmCoverageRank {
+    Ordinary,
+    Poor,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum SpeedRank {
     Ordinary,
     Slow,
@@ -261,6 +267,7 @@ struct Preference {
     demoted: bool,
     probe_not_due: bool,
     saturated: bool,
+    warm_coverage: WarmCoverageRank,
     speed: SpeedRank,
     primary_load: usize,
     fallback_load: usize,
@@ -387,6 +394,13 @@ impl Entry {
             // peer cannot starve recovery. A ready hedge prefers a serving peer.
             probe_not_due: !due,
             saturated,
+            // Prefer available peers whose recent warming requests found articles.
+            // Keep low-coverage providers eligible for fallback in the same level.
+            warm_coverage: if workload == Workload::Warm && self.stats.poor_warm_coverage() {
+                WarmCoverageRank::Poor
+            } else {
+                WarmCoverageRank::Ordinary
+            },
             speed,
             primary_load,
             fallback_load,
@@ -2915,6 +2929,56 @@ mod tests {
         for entry in client.snapshot().iter() {
             assert_eq!(entry.provider.pool.warming_load(), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn warming_routes_around_repeated_misses_and_still_uses_the_provider_as_fallback() {
+        let corpus = Corpus::generate(1025, 16, 1024);
+        let weak = LoopbackServer::start(vec![corpus.articles[15].clone()])
+            .await
+            .unwrap();
+        let strong = LoopbackServer::start(corpus.articles[..15].to_vec())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(12);
+        let client = Client::new([
+            provider_with_capacity(&weak, &downloads, 2, 1),
+            provider_with_capacity(&strong, &downloads, 2, 1),
+        ]);
+        for article in &corpus.articles[..12] {
+            client
+                .body(&article.message_id, Workload::Warm, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(weak.body_commands(), 12);
+        client
+            .body(&corpus.articles[12].message_id, Workload::Warm, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            weak.body_commands(),
+            12,
+            "the ready peer goes first for warming"
+        );
+        client
+            .body(&corpus.articles[13].message_id, Workload::Stream, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            weak.body_commands(),
+            13,
+            "playback keeps its normal preference"
+        );
+        client
+            .body(&corpus.articles[15].message_id, Workload::Warm, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            weak.body_commands(),
+            14,
+            "the provider still serves fallback articles"
+        );
     }
 
     #[tokio::test]

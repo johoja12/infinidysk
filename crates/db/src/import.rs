@@ -135,13 +135,36 @@ impl Db {
     /// Stamps download directories carried over without a job, as `(path, job)`, with
     /// that job and their own name, in one transaction. Directories that already have a
     /// job, and jobs another directory has, are left alone. Returns how many changed.
+    ///
+    /// Takes the write lock only when a directory still lacks a job: SQLite makes an
+    /// `UPDATE` that matches nothing wait for it, and hold it, like any other.
     pub async fn stamp_jobs(&self, dirs: &[(String, JobId)]) -> Result<u64, Error> {
+        const LOOKUP: usize = 500;
+        let mut unstamped: HashSet<String> = HashSet::new();
+        for chunk in dirs.chunks(LOOKUP) {
+            let marks: Vec<String> = (1..=chunk.len()).map(|n| format!("${n}")).collect();
+            let sql = format!(
+                "SELECT path FROM items WHERE job_id IS NULL AND path IN ({})",
+                marks.join(",")
+            );
+            let found: Vec<String> = on!(self, pool => {
+                let mut query = sqlx::query_scalar(sqlx::AssertSqlSafe(sql));
+                for (path, _) in chunk {
+                    query = query.bind(path);
+                }
+                query.fetch_all(pool).await?
+            });
+            unstamped.extend(found);
+        }
+        if unstamped.is_empty() {
+            return Ok(0);
+        }
         let sql = "UPDATE items SET job_id = $2, job_name = name WHERE path = $1 \
                    AND job_id IS NULL AND NOT EXISTS (SELECT 1 FROM items WHERE job_id = $2)";
         let mut stamped = 0;
         on!(self, pool => {
             let mut tx = pool.begin().await?;
-            for (path, job) in dirs {
+            for (path, job) in dirs.iter().filter(|(path, _)| unstamped.contains(path)) {
                 let done = sqlx::query(sql).bind(path).bind(job.0).execute(&mut *tx).await?;
                 stamped += done.rows_affected();
             }

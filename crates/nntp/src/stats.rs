@@ -40,6 +40,34 @@ const OUTCOMES: usize = Outcome::ALL.len();
 const WORKLOADS: usize = Workload::ALL.len();
 /// One unexpected-reply warning per provider and reply code this often.
 const LOG_UNEXPECTED_EVERY: Duration = Duration::from_hours(1);
+const WARM_COVERAGE_IDLE: Duration = Duration::from_secs(30);
+
+/// A short history of definitive answers. Transient errors and cancelled
+/// requests use the existing connection handling and say nothing about coverage.
+#[derive(Default)]
+struct WarmCoverage {
+    misses: u16,
+    last_answer: Option<Instant>,
+}
+
+impl WarmCoverage {
+    fn recent(&self, now: Instant) -> bool {
+        self.last_answer
+            .is_some_and(|last| now.saturating_duration_since(last) < WARM_COVERAGE_IDLE)
+    }
+
+    fn record(&mut self, miss: bool, now: Instant) {
+        if !self.recent(now) {
+            self.misses = 0;
+        }
+        self.misses = (self.misses << 1) | u16::from(miss);
+        self.last_answer = Some(now);
+    }
+
+    fn poor(&self, now: Instant) -> bool {
+        self.misses.count_ones() >= 12 && self.recent(now)
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Stats {
@@ -49,6 +77,7 @@ pub(crate) struct Stats {
     latency: [[AtomicU64; LATENCY_BUCKETS]; WORKLOADS],
     connect_failures: AtomicU64,
     trips: AtomicU64,
+    warm_coverage: Mutex<WarmCoverage>,
     /// Recent transfer time on one connection, in nanoseconds per KiB. Zero: not measured.
     pace: AtomicU64,
     /// Last warning and warnings held back since, by reply code (`None`: malformed).
@@ -87,6 +116,12 @@ impl Stats {
     }
 
     pub(crate) fn record(&self, workload: Workload, outcome: Outcome, bytes: u32, took: Duration) {
+        if workload == Workload::Warm && matches!(outcome, Outcome::Retrieved | Outcome::NotFound) {
+            self.warm_coverage
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record(outcome == Outcome::NotFound, Instant::now());
+        }
         let w = workload as usize;
         self.attempts[w][outcome.index()].fetch_add(1, Ordering::Relaxed);
         if bytes > 0 {
@@ -98,6 +133,13 @@ impl Stats {
             let bucket = micros.bit_width() as usize;
             self.latency[w][bucket.min(LATENCY_BUCKETS - 1)].fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub(crate) fn poor_warm_coverage(&self) -> bool {
+        self.warm_coverage
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .poor(Instant::now())
     }
 
     pub(crate) fn failed(&self, workload: Workload) {
@@ -293,5 +335,32 @@ mod tests {
         let later = now + LOG_UNEXPECTED_EVERY;
         assert_eq!(stats.unexpected(Some(400), later), Some(2));
         assert_eq!(stats.unexpected(Some(400), later), None);
+    }
+}
+
+#[cfg(test)]
+mod warm_coverage_tests {
+    use super::*;
+
+    #[test]
+    fn warming_coverage_recovers_after_hits_or_inactivity() {
+        let now = Instant::now();
+        let mut coverage = WarmCoverage::default();
+        for _ in 0..12 {
+            coverage.record(true, now);
+        }
+        assert!(coverage.poor(now));
+        for _ in 0..5 {
+            coverage.record(false, now);
+        }
+        assert!(!coverage.poor(now));
+
+        for _ in 0..12 {
+            coverage.record(true, now);
+        }
+        let later = now + WARM_COVERAGE_IDLE;
+        assert!(!coverage.poor(later));
+        coverage.record(true, later);
+        assert!(!coverage.poor(later));
     }
 }

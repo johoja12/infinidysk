@@ -629,21 +629,14 @@ async fn compatible_warming_fills_partial_and_new_sources_then_reuses_them_witho
             revision: key.revision(),
             scope: &scope,
         };
-        let automatic = warming.enqueue_automatic(request()).await.unwrap();
         let before = server.body_commands();
-        for _ in 0..5 {
+        assert!(
             warming
-                .tick(&infinidysk_prefetch::Settings {
-                    enabled: true,
-                    ..Default::default()
-                })
+                .enqueue_automatic(request())
                 .await
-                .unwrap();
-        }
-        let repeated = warming.enqueue_automatic(request()).await.unwrap();
-        assert_eq!(automatic.id, repeated.id);
-        assert_eq!(repeated.state, infinidysk_prefetch::State::Complete);
-        assert_eq!(repeated.source_bytes, 0);
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(server.body_commands(), before);
     }
     assert_eq!(
