@@ -378,9 +378,21 @@ pub struct Watch {
     head: Mutex<Option<(u32, Option<Arc<Wait>>)>>,
     budget: AtomicU64,
     supplied: Mutex<Vec<Supplied>>,
+    yields: AtomicBool,
 }
 
 impl Watch {
+    /// Whether this reader keeps its read-ahead small, because a file someone is
+    /// watching needs the providers.
+    pub fn set_yields(&self, yields: bool) {
+        self.yields.store(yields, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn yields(&self) -> bool {
+        self.yields.load(Ordering::Relaxed)
+    }
+
     /// The reader is blocked on `segment`, fetched as `wait` describes; `None` once not.
     pub fn set_head(&self, head: Option<(u32, Option<Arc<Wait>>)>) {
         *self.lock() = head;

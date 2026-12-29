@@ -52,6 +52,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Wait after a refused warming step while something plays. The idle wait is a second,
 /// long enough for a thin cache lead to run out.
 const LEAD_RETRY: Duration = Duration::from_millis(200);
+/// How often to check whether other reads must make room for playback.
+const PROTECT_PLAYBACK: Duration = Duration::from_millis(500);
 /// Idle connections kept open to each primary-level provider, so a play after a
 /// pause skips the handshake.
 const WARM_FLOOR: usize = 2;
@@ -1172,6 +1174,22 @@ async fn serve_inner(
     )
     .await
     .context("loading Plex predictions")?;
+    let protect_task = {
+        let prefetch = Arc::clone(&prefetch);
+        let config = Arc::clone(&config);
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(PROTECT_PLAYBACK);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {()=stop.cancelled()=>break,_=tick.tick()=>{}}
+                let settings = config.read().await.settings().prefetch.clone();
+                if let Err(error) = prefetch.protect_playback(&settings).await {
+                    warn!(reason=%error,"playback protection deferred");
+                }
+            }
+        })
+    };
     let predictions_task = {
         let predictions = Arc::clone(&predictions);
         let stop = cancel.clone();
@@ -1180,7 +1198,7 @@ async fn serve_inner(
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tokio::select! {()=stop.cancelled()=>break,_=tick.tick()=>{}}
-                tokio::select! {()=stop.cancelled()=>break,result=predictions.tick(false)=>if let Err(error)=result {warn!(reason=%error,"Plex predictions deferred");}}
+                tokio::select! {()=stop.cancelled()=>break,result=predictions.tick_playback()=>if let Err(error)=result {warn!(reason=%error,"Plex predictions deferred");}}
             }
         })
     };
@@ -1380,6 +1398,7 @@ async fn serve_inner(
     regrab_observer_task.abort();
     prefetch_task.abort();
     predictions_task.abort();
+    protect_task.abort();
     library_metadata_task.abort();
     discovery_task.abort();
     cleanup_task.abort();

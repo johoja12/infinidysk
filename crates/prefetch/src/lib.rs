@@ -70,6 +70,8 @@ const LEAD_PUBLICATIONS: usize = 3;
 /// Windows one idle turn may fill before other queued work gets its turn. Each new
 /// turn starts with nothing in flight, so short turns leave the providers unused.
 const IDLE_WARM_WINDOWS: u64 = 2;
+/// A full-file job at this priority or above belongs to a file someone is watching.
+const PLAYBACK_PRIORITY: u8 = 90;
 const MAX_RANGES: usize = 64;
 const RETRY_MS: i64 = 5 * 60 * 1000;
 const EXPIRY_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -1147,6 +1149,10 @@ impl Queue {
                 continue;
             };
             let same_file = full_file_lead == Some(session.item);
+            // A reader held back for this lead waits by design.
+            if full_file_lead.is_some() && !same_file && session.watch().yields() {
+                continue;
+            }
             let wait = relevant_wait(wait, full_file_lead.is_some(), same_file, || {
                 self.vfs.shared_warming_window(SHARED_WARM_ARTICLES) == SHARED_WARM_ARTICLES
             });
@@ -1250,6 +1256,84 @@ impl Queue {
     /// tried again soon: the lead drains while the worker sleeps.
     pub fn playback_needs_lead(&self) -> bool {
         !self.playback_positions().is_empty()
+    }
+
+    /// Holds back readers of other files while a file someone watches has little cached
+    /// ahead of it. A scan otherwise takes an equal share of the providers, and on a cold
+    /// file that leaves playback less than it needs.
+    pub async fn protect_playback(&self, settings: &Settings) -> anyhow::Result<()> {
+        let thin = if settings.enabled {
+            self.thin_playback().await
+        } else {
+            Ok(HashSet::new())
+        };
+        // Never leave readers held back on an error.
+        let (items, result) = match thin {
+            Ok(items) => (items, Ok(())),
+            Err(error) => (HashSet::new(), Err(error)),
+        };
+        self.vfs.sessions().prefer(items);
+        result
+    }
+
+    /// Every watched file, when at least one of them needs the providers and another
+    /// file is being read too; empty otherwise. Only a file whose warming can run counts
+    /// as needing them: no other lead would ever grow enough to let the readers go.
+    async fn thin_playback(&self) -> anyhow::Result<HashSet<ItemId>> {
+        let none = HashSet::new();
+        let Some(cache) = self.vfs.native_cache() else {
+            // Without a cache no lead can grow, so other readers would wait for the
+            // whole film.
+            return Ok(none);
+        };
+        let open = self.vfs.sessions().open();
+        let mut positions = self.playback_positions();
+        if positions.is_empty() || open.iter().all(|s| s.item == open[0].item) {
+            return Ok(none);
+        }
+        let queued: HashSet<_> = {
+            let ledger = self.lock_ledger().await?;
+            if ledger.paused {
+                return Ok(none);
+            }
+            let now = now_ms();
+            ledger
+                .jobs
+                .iter()
+                .filter(|job| {
+                    job.priority >= PLAYBACK_PRIORITY && full_file_warm(job) && runnable(job, now)
+                })
+                .map(|job| ItemId(job.item))
+                .collect()
+        };
+        {
+            let now = Instant::now();
+            let demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
+            positions.retain(|(item, _), _| demand.playing(*item, now) || queued.contains(item));
+        }
+        let watched: HashSet<_> = positions.keys().map(|(item, _)| *item).collect();
+        if open.iter().all(|s| watched.contains(&s.item)) {
+            return Ok(none);
+        }
+        for ((id, size), position) in positions {
+            if !queued.contains(&id) {
+                continue;
+            }
+            let Some(item) = self.db.item(id).await? else {
+                continue;
+            };
+            let key = self.vfs.cache_key(&item).await?;
+            let end = cache
+                .native_coverage(&key)
+                .await?
+                .iter()
+                .find(|r| r.start <= position.offset && position.offset < r.end)
+                .map_or(position.offset, |r| r.end);
+            if end < size && end - position.offset < SHORT_PLAYBACK_LEAD {
+                return Ok(watched);
+            }
+        }
+        Ok(none)
     }
 
     /// Whether the active turn must end. `hold` tells its reader to stop asking for more
