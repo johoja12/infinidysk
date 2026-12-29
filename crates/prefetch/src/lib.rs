@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{
     Arc, PoisonError,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime};
 
@@ -47,6 +47,10 @@ const LARGE_LEAD_WARM_ARTICLES: usize = 128;
 const LARGE_LEAD_WARM_BLOCKS: u64 = 32;
 const MAX_LEAD_WARM_BLOCKS: u64 = 64;
 const SHORT_PLAYBACK_LEAD: u64 = MAX_LEAD_WARM_BLOCKS * BLOCK;
+/// Below this lead, one slow block for another job can outlast what playback has left.
+const THIN_PLAYBACK_LEAD: u64 = 16 * BLOCK;
+/// Other work still gets a block this often while the lead stays thin.
+const THIN_LEAD_OTHER_WORK_MS: i64 = 30_000;
 const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
 const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
@@ -375,6 +379,8 @@ pub struct Queue {
     step: Arc<Mutex<()>>,
     automatic_turn: AtomicUsize,
     lead_turns: AtomicUsize,
+    /// When work other than a playback lead last had a turn, in wall-clock milliseconds.
+    other_turn_at: AtomicI64,
     last_turn_manual: AtomicBool,
     needs_gap_compaction: AtomicBool,
     gap_sweep_cursor: AtomicUsize,
@@ -452,6 +458,7 @@ impl Queue {
             step: Arc::new(Mutex::new(())),
             automatic_turn: AtomicUsize::new(0),
             lead_turns: AtomicUsize::new(0),
+            other_turn_at: AtomicI64::new(0),
             last_turn_manual: AtomicBool::new(false),
             needs_gap_compaction: AtomicBool::new(true),
             gap_sweep_cursor: AtomicUsize::new(0),
@@ -1232,8 +1239,14 @@ impl Queue {
         positions
     }
 
+    /// Whether something is being played or was moments ago. A refused step should be
+    /// tried again soon: the lead drains while the worker sleeps.
+    pub fn playback_needs_lead(&self) -> bool {
+        !self.playback_positions().is_empty()
+    }
+
     /// Whether the active turn must end. `hold` tells its reader to stop asking for more
-    /// while playback waits on the file this turn leads.
+    /// while any playback waits during a turn that leads a file.
     fn warming_interrupted(
         &self,
         started: WarmingMode,
@@ -1244,7 +1257,14 @@ impl Queue {
         let held = |wait: Option<Duration>| wait.is_some_and(|wait| wait >= HOLD_WARMING_AFTER);
         // The articles in flight are the next ones this reader needs, and dropping them
         // frees nothing: providers send every requested reply before a new turn may start.
-        hold.store(held(pressure.lead_wait), Ordering::Relaxed);
+        // That holds whichever file the waiting reader is on.
+        if lead.is_some() {
+            hold.store(
+                held(pressure.lead_wait) || held(pressure.other_wait),
+                Ordering::Relaxed,
+            );
+            return false;
+        }
         // A transient permit waiter can close admission for the next window
         // without discarding a block already in flight. The provider still
         // gives waiting foreground requests priority over warming.
@@ -1365,10 +1385,17 @@ impl Queue {
                 .filter(|(_, distance)| *distance < SHORT_PLAYBACK_LEAD)
                 .map(|(job, _)| job.id);
             let job = priority
-                .filter(|_| {
+                .filter(|(job, distance)| {
                     // The regular rotation cannot do source work during a hold.
                     mode == WarmingMode::Held
                         || self.lead_turns.load(Ordering::Relaxed) < MAX_LEAD_TURNS
+                        || (*distance < THIN_PLAYBACK_LEAD
+                            // A scan's own job never has a lead to protect.
+                            && job.family != Family::Read
+                            // A clock set back must not hide other work for longer.
+                            && (0..THIN_LEAD_OTHER_WORK_MS).contains(
+                                &now.saturating_sub(self.other_turn_at.load(Ordering::Relaxed)),
+                            ))
                 })
                 .map_or_else(
                     || {
@@ -1401,6 +1428,7 @@ impl Queue {
         // round robin where it was, so no lane loses its turn.
         if let Some(next_turn) = next_turn {
             self.lead_turns.store(0, Ordering::Relaxed);
+            self.other_turn_at.store(now, Ordering::Relaxed);
             self.last_turn_manual
                 .store(job.automatic_scope.is_none(), Ordering::Relaxed);
             self.automatic_turn.store(next_turn, Ordering::Relaxed);

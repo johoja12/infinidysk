@@ -1200,6 +1200,84 @@ async fn idle_warming_keeps_the_lead_between_buffered_playback_reads() {
     assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
 }
 
+/// Providers send every requested reply, so dropping a lead's articles because some
+/// other file waits frees nothing and costs playback its next block.
+#[tokio::test]
+async fn a_wait_on_another_file_keeps_the_articles_a_lead_already_asked_for() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, server, _) =
+        fixture_geometry(&t, false, 0, 48, 1024 * 1024, 32).await;
+    let parent = vfs.db().item(item.parent.unwrap()).await.unwrap().unwrap();
+    let mut scanned = Item::child(&parent, "scanned-file.mkv", ItemKind::NzbFile).unwrap();
+    scanned.size = item.size;
+    let scanned_blob = BlobId::new();
+    scanned.meta_blob = Some(scanned_blob);
+    let metadata = vfs
+        .db()
+        .blob(item.meta_blob.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    vfs.db()
+        .insert(&[scanned.clone()], &[(scanned_blob, &metadata)])
+        .await
+        .unwrap();
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key).unwrap();
+    assert!(
+        cache
+            .put(
+                &lease,
+                0,
+                bytes::Bytes::copy_from_slice(&corpus.data[..BLOCK_BYTES])
+            )
+            .await
+            .unwrap()
+    );
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let open = async |file: Item, client: &str| {
+        vfs.open(
+            &Node::Item(file),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: client.into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let mut player = open(item.clone(), "fixture-player").await;
+    player.read_exact(&mut [0]).await.unwrap();
+
+    // Articles 4 to 7 are the lead's next block. The scan waits on a later one.
+    let (lead_asked, lead_release) = server.hold_article(&corpus.articles[4].message_id);
+    let (scan_asked, scan_release) = server.hold_article(&corpus.articles[40].message_id);
+    let turn = {
+        let queue = Arc::clone(&queue);
+        tokio::spawn(async move { queue.tick(&settings()).await })
+    };
+    lead_asked.await.unwrap();
+    let mut scan = open(scanned, "fixture-scan").await;
+    let scan = tokio::spawn(async move {
+        scan.seek(SeekFrom::Start(10 * BLOCK)).await.unwrap();
+        scan.read_exact(&mut [0; 64]).await.unwrap();
+    });
+    scan_asked.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(!turn.is_finished(), "the turn waits for its own articles");
+    lead_release.send(()).unwrap();
+    assert!(turn.await.unwrap().unwrap());
+    assert!(cache.get(&lease, 1).await.is_some());
+    // A hedged second request may already have answered the scan.
+    let _ = scan_release.send(());
+    scan.await.unwrap();
+}
+
 /// A scan keeps an unrelated handle open while the player empties its own buffer.
 #[tokio::test]
 async fn another_reader_does_not_take_the_lead_from_buffered_playback() {
@@ -1291,7 +1369,7 @@ async fn another_reader_does_not_take_the_lead_from_buffered_playback() {
 async fn unrelated_warming_gets_one_block_while_playback_builds_its_lead() {
     let t = Temp::new();
     let (vfs, item, cache, corpus, _server, _) =
-        fixture_geometry(&t, false, 0, 40, 1024 * 1024, 32).await;
+        fixture_geometry(&t, false, 0, 64, 1024 * 1024, 32).await;
     let parent = vfs.db().item(item.parent.unwrap()).await.unwrap().unwrap();
     let mut other = Item::child(&parent, "other-file.mkv", ItemKind::NzbFile).unwrap();
     other.size = item.size;
@@ -1364,8 +1442,11 @@ async fn unrelated_warming_gets_one_block_while_playback_builds_its_lead() {
         .find(|job| job.id == unrelated.id)
         .unwrap();
     assert_eq!(job.verified_bytes, BLOCK);
-    assert!(queue.tick(&settings()).await.unwrap());
-    assert!(cache.get(&lease, 4).await.is_some());
+    // The lead is still thin, so the next fairness turn does not come round this soon.
+    for block in 4..14 {
+        assert!(queue.tick(&settings()).await.unwrap());
+        assert!(cache.get(&lease, block).await.is_some(), "block {block}");
+    }
 }
 
 #[tokio::test]
