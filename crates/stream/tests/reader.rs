@@ -891,6 +891,39 @@ async fn a_stalled_segment_is_hedged_instead_of_blocking_the_reader() {
     assert!(provider >= summary.longest_stall_ns / 2, "{summary:?}");
 }
 
+/// Slow opening articles make twice the median seconds long. A head that most of the
+/// window has overtaken must not wait for that.
+#[tokio::test]
+async fn a_head_overtaken_by_most_of_the_window_is_hedged_before_twice_the_median() {
+    const DELAY: Duration = Duration::from_millis(800);
+    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
+    let impairment = Impairment {
+        response_delay: DELAY,
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    let (_asked, release) = server.hold_article(&corpus.articles[1].message_id);
+    let (client, layout) = setup_sized(&corpus, &[&server], Duration::from_secs(5), 16);
+    let trace = Arc::new(Trace::new(10_000));
+    let mut reader = SegmentReader::new(client, layout, 8).with_trace(Arc::clone(&trace));
+    let mut data = vec![0; 2 * ARTICLE_SIZE];
+    reader.read_exact(&mut data).await.unwrap();
+    assert!(data == corpus.data[..data.len()]);
+    let hedged = trace
+        .records()
+        .0
+        .iter()
+        .find_map(|r| matches!(r.event, Event::Hedge { segment: 1 }).then_some(r.at_ns))
+        .expect("the held article is hedged");
+    assert!(
+        Duration::from_nanos(hedged) < DELAY * 7 / 4,
+        "hedged after {hedged} ns"
+    );
+    drop(release);
+}
+
 #[tokio::test]
 async fn response_waits_use_spare_capacity_without_moving_the_stall() {
     const SIZE: usize = 1_000_000;
@@ -1382,9 +1415,18 @@ fn setup_timed(
     servers: &[&LoopbackServer],
     timeout: Duration,
 ) -> (Arc<Client>, Arc<Layout>) {
+    setup_sized(corpus, servers, timeout, 4)
+}
+
+fn setup_sized(
+    corpus: &Corpus,
+    servers: &[&LoopbackServer],
+    timeout: Duration,
+    max_connections: usize,
+) -> (Arc<Client>, Arc<Layout>) {
     let article_size = corpus.data.len() / corpus.articles.len();
     let config = PoolConfig {
-        max_connections: 4,
+        max_connections,
         pipeline_depth: 4,
         idle_timeout: Duration::from_secs(5),
         min_connections: 0,
@@ -4442,7 +4484,7 @@ async fn progressive_ramp_curve_across_segment_sizes_and_seek_resets() {
             "out-of-window seek must reset ramp to opening wave"
         );
 
-        // Bounded range opens full prefetch immediately (up to range end), bypassing ramp.
+        // A bounded range opens with the same wave: a full window would starve the head.
         let bounded_trace = Arc::new(Trace::new(100_000));
         let mut bounded = SegmentReader::new(client, layout, prefetch)
             .with_prewarm(false)
@@ -4450,10 +4492,10 @@ async fn progressive_ramp_curve_across_segment_sizes_and_seek_resets() {
             .with_trace(Arc::clone(&bounded_trace));
         bounded.set_end((prefetch as u64 + 1) * seg_size as u64);
         bounded.read_exact(&mut [0; 1]).await.unwrap();
-        assert_eq!(
-            last_queued(&bounded_trace),
-            u32::try_from(prefetch).unwrap(),
-            "bounded range must open full prefetch immediately"
+        // The byte read may already have made room for one more.
+        assert!(
+            (expected_initial..=expected_initial + 1).contains(&last_queued(&bounded_trace)),
+            "bounded range must open with the opening wave"
         );
     }
 }
