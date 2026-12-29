@@ -20,7 +20,7 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use utoipa::ToSchema;
@@ -145,6 +145,17 @@ pub struct Predictions {
     local: LocalResolver,
     current: Mutex<Current>,
     refresh: AsyncMutex<()>,
+    plays: Mutex<Plays>,
+}
+/// How long after a file's first read Plex may take to report its playback.
+const PLAY_REPORT: Duration = Duration::from_secs(60);
+/// What the check for new playback has seen.
+#[derive(Default)]
+struct Plays {
+    /// Open files, and since when.
+    reads: HashMap<ItemId, Instant>,
+    /// Playing sessions a refresh has already covered.
+    sessions: HashSet<[String; 3]>,
 }
 impl Predictions {
     pub async fn load(
@@ -184,7 +195,60 @@ impl Predictions {
             local,
             current: Mutex::new(current),
             refresh: AsyncMutex::new(()),
+            plays: Mutex::default(),
         }))
+    }
+    /// The regular refresh, brought forward when something starts playing. A cold file
+    /// has no warming and no priority until then, and buffers if other files are read.
+    pub async fn tick_playback(&self) -> anyhow::Result<()> {
+        let sessions = self.new_sessions().await;
+        self.tick(sessions.is_some()).await?;
+        if let Some(sessions) = sessions {
+            self.plays
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .sessions = sessions;
+        }
+        Ok(())
+    }
+    /// Every session playing now, if one of them is new. Asks Plex only while a file
+    /// opened recently is still being read.
+    async fn new_sessions(&self) -> Option<HashSet<[String; 3]>> {
+        let recent = {
+            let open: HashSet<_> = self.vfs.sessions().open().iter().map(|s| s.item).collect();
+            let mut plays = self.plays.lock().unwrap_or_else(PoisonError::into_inner);
+            // Clients such as rclone close a file between two chunks.
+            plays
+                .reads
+                .retain(|item, at| open.contains(item) || at.elapsed() < PLAY_REPORT);
+            for item in open {
+                plays.reads.entry(item).or_insert_with(Instant::now);
+            }
+            plays.reads.values().any(|at| at.elapsed() < PLAY_REPORT)
+        };
+        let settings = self.config.read().await.settings().clone();
+        let options = &settings.prefetch.plex;
+        if !recent || !settings.prefetch.enabled || !options.enabled || !options.realtime {
+            return None;
+        }
+        let mut playing = HashSet::new();
+        for server in settings.plex.servers.iter().filter(|s| s.enabled) {
+            // The regular refresh reports a server that does not answer.
+            let sessions =
+                tokio::time::timeout(Duration::from_secs(5), self.client.sessions(server))
+                    .await
+                    .ok()?
+                    .ok()?;
+            playing.extend(
+                sessions
+                    .into_iter()
+                    .filter(|s| s.state == "playing")
+                    .filter(|s| options.policy.allows_viewer(&server.id, &s.user))
+                    .map(|s| [server.id.clone(), s.id, s.media.rating_key]),
+            );
+        }
+        let plays = self.plays.lock().unwrap_or_else(PoisonError::into_inner);
+        (!playing.is_subset(&plays.sessions)).then_some(playing)
     }
     pub async fn snapshot(&self) -> Snapshot {
         let settings = self.config.read().await.settings().clone();
@@ -1282,6 +1346,45 @@ mod tests {
         let json = serde_json::to_string(&f.service.snapshot().await).unwrap();
         assert!(!json.contains("fixture-cloud-token") && !json.contains("fixture-viewer-resource"));
     }
+    #[tokio::test]
+    async fn new_playback_is_warmed_without_waiting_for_the_next_refresh() {
+        use tokio::io::AsyncReadExt as _;
+        let f = fixture().await;
+        f.service.tick(true).await.unwrap();
+        let first = f.service.snapshot().await.updated_at;
+        f.service.tick_playback().await.unwrap();
+        assert_eq!(
+            f.service.snapshot().await.updated_at,
+            first,
+            "nothing is being read, so nothing new can play"
+        );
+        let mut reader = f
+            .vfs
+            .open(
+                &Node::Item(f.files[0].clone()),
+                infinidysk_vfs::Origin {
+                    delivery: infinidysk_vfs::Delivery::WebDav,
+                    client: "fixture-player".into(),
+                    player: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        reader.read_exact(&mut [0]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        f.service.tick_playback().await.unwrap();
+        let second = f.service.snapshot().await.updated_at;
+        assert!(second > first, "a new session brings the refresh forward");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        f.service.tick_playback().await.unwrap();
+        assert_eq!(
+            f.service.snapshot().await.updated_at,
+            second,
+            "the same session does so once"
+        );
+    }
+
     #[tokio::test]
     async fn incomplete_pass_retains_last_complete_snapshot_and_backoff() {
         let f = fixture().await;
