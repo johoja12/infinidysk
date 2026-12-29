@@ -67,12 +67,21 @@ const INITIAL_AHEAD_BYTES: u64 = 16 * 1024 * 1024;
 /// Segments at least this large open with [`INITIAL_AHEAD_BYTES`] instead of
 /// [`SMALL_INITIAL_AHEAD_BYTES`].
 const RAMP_SEGMENT_BYTES: u64 = 1024 * 1024;
+/// How much a bounded read's window grows per delivered byte. Its range will be read, so
+/// it grows faster than an open-ended one: a 60 MB window fills after 10 MB.
+const BOUNDED_RAMP: u64 = 5;
 /// Reads shorter than this (to end of file) do not prewarm connections.
 const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
 /// A head fetch slower than this multiple of the reader's median fetch time, and at
 /// least [`MIN_HEDGE_DELAY`], is raced by a duplicate once a later segment has arrived,
 /// or sooner while it still waits for a response and the preferred provider has room.
 const HEDGE_FACTOR: u32 = 2;
+/// Once this many of the next [`NEIGHBOURS`] segments have arrived, the head is raced
+/// after [`MIN_HEDGE_DELAY`]. The median lags behind: right after opening it holds one or
+/// two slow fetches, and twice that is seconds. Only the nearest ones count, because they
+/// started with the head; most of a window that just grew has barely started.
+const OUTRUN: usize = 4;
+const NEIGHBOURS: usize = 8;
 const MIN_HEDGE_DELAY: Duration = Duration::from_millis(500);
 /// Shortest silence that makes a body transfer hedgeable. A live provider sends a
 /// body in small, steady reads; a longer gap is a lost connection or a stuck provider.
@@ -1066,10 +1075,20 @@ impl SegmentReader {
     }
 
     fn playback_ahead(&self) -> usize {
-        if self.bounded {
-            return self.prefetch;
-        }
         let step = self.layout.segments.first().map_or(1, |s| s.size.max(1));
+        if self.bounded {
+            // rclone opens a file with a long bounded range. A full window at once leaves
+            // the article the reader waits for with a sliver of the link.
+            let floor = if step >= RAMP_SEGMENT_BYTES {
+                INITIAL_AHEAD_BYTES
+            } else {
+                SMALL_INITIAL_AHEAD_BYTES
+            };
+            let target = floor + self.consumed_bytes.saturating_mul(BOUNDED_RAMP);
+            return usize::try_from(target.div_ceil(step))
+                .unwrap_or(usize::MAX)
+                .clamp(1, self.prefetch);
+        }
         let ramped = self.consumed_bytes.saturating_mul(RAMP_NUM) / RAMP_DEN;
         if step >= RAMP_SEGMENT_BYTES {
             let floor = usize::try_from((INITIAL_AHEAD_BYTES / step).max(4))
@@ -1130,7 +1149,7 @@ impl SegmentReader {
                 self.background,
             );
             let is_head = index == read_index;
-            let ramping = !self.bounded && !is_head && self.window == WindowState::Ramping;
+            let ramping = !is_head && self.window == WindowState::Ramping;
             // What tokio-console calls the task: the segment a read waits for now, one ahead
             // of it, or a segment of a strict read, which checks data instead of playing it.
             let name = if strict {
@@ -1662,6 +1681,13 @@ impl SegmentReader {
         let can_use_spare = view
             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
         let later_finished = self.pending.iter().skip(1).any(|f| f.task.is_finished());
+        let neighbours = self.pending.iter().skip(1).take(NEIGHBOURS);
+        let overtaken = neighbours.filter(|f| f.task.is_finished()).count() >= OUTRUN;
+        let outlier_after = if overtaken && !shared_warm {
+            MIN_HEDGE_DELAY
+        } else {
+            delay
+        };
         let pacing = view.is_some_and(|v| v.pacing);
         // Measure unpaced provider-wire time over the active provider attempt (`from`),
         // excluding local gate/admission/budget/permit waits and local bandwidth pacing,
@@ -1673,7 +1699,7 @@ impl SegmentReader {
         // provider is not uniformly slow: a head still on the wire past `delay` is a slow
         // outlier, even if bytes are trickling in or it crossed multiple wire stages.
         let slow_outlier =
-            later_finished && !ineligible && !cooling && !pacing && wire_elapsed >= delay;
+            later_finished && !ineligible && !cooling && !pacing && wire_elapsed >= outlier_after;
         // With nothing behind the head (end of file) there is no later arrival to wait for.
         let later = self.pending.len() == 1 || later_finished;
         let hint = HedgeHint {
@@ -1773,13 +1799,17 @@ impl SegmentReader {
         } else if ineligible || is_due || slow_outlier {
             now + HEDGE_RECHECK
         } else {
-            let wait_for = if later_finished && !pacing {
-                threshold
-                    .saturating_sub(stalled_for)
-                    .min(delay.saturating_sub(wire_elapsed))
-            } else {
-                threshold.saturating_sub(stalled_for)
-            };
+            let mut wait_for = threshold.saturating_sub(stalled_for);
+            if !pacing {
+                if later_finished {
+                    wait_for = wait_for.min(delay.saturating_sub(wire_elapsed));
+                }
+                if !shared_warm {
+                    // Nothing wakes this reader when its neighbours arrive.
+                    let overtaken_from = MIN_HEDGE_DELAY.saturating_sub(wire_elapsed);
+                    wait_for = wait_for.min(overtaken_from.max(HEDGE_RECHECK));
+                }
+            }
             now + wait_for
         };
         let recheck = self
@@ -2734,6 +2764,10 @@ mod tests {
         reader.align(50);
         assert_eq!(reader.ahead(), 4);
         reader.set_end(400_000_000);
+        assert_eq!(reader.ahead(), 4, "a bounded read opens small too");
+        reader.consumed_bytes = 4_000_000;
+        assert_eq!(reader.ahead(), 9, "but grows faster");
+        reader.consumed_bytes = 80_000_000;
         assert_eq!(reader.ahead(), 14);
         reader.set_end(reader.layout.len());
         reader.consumed_bytes = 80_000_000;

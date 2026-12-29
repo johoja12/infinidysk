@@ -371,6 +371,10 @@ pub struct Supplied {
     pub bytes: u64,
 }
 
+/// A provider that missed this many articles of one file in a row most likely lacks the
+/// file: an upload is stored or expires as a whole.
+const LACKING_MISSES: u32 = 3;
+
 /// Live state of one reader: the segment it is blocked on, the read-ahead budget it
 /// holds and what each provider delivered to it.
 #[derive(Default)]
@@ -378,6 +382,8 @@ pub struct Watch {
     head: Mutex<Option<(u32, Option<Arc<Wait>>)>>,
     budget: AtomicU64,
     supplied: Mutex<Vec<Supplied>>,
+    /// Articles in a row each provider answered it lacks.
+    misses: Mutex<Vec<(u16, u32)>>,
     yields: AtomicBool,
 }
 
@@ -419,8 +425,32 @@ impl Watch {
         self.budget.load(Ordering::Relaxed)
     }
 
+    /// `provider` answered that it lacks an article of this reader's file.
+    pub fn miss(&self, provider: u16) {
+        let mut misses = self.misses.lock().unwrap_or_else(PoisonError::into_inner);
+        match misses.iter_mut().find(|(id, _)| *id == provider) {
+            Some((_, count)) => *count = count.saturating_add(1),
+            None => misses.push((provider, 1)),
+        }
+    }
+
+    /// Whether `provider` most likely lacks this reader's whole file. An article it
+    /// delivers clears this.
+    #[must_use]
+    pub fn lacking(&self, provider: u16) -> bool {
+        self.misses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|&(id, count)| id == provider && count >= LACKING_MISSES)
+    }
+
     /// `provider` delivered an article of `bytes` to this reader.
     pub fn supply(&self, provider: u16, bytes: u32) {
+        self.misses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|&(id, _)| id != provider);
         let mut supplied = self.supplied.lock().unwrap_or_else(PoisonError::into_inner);
         match supplied.iter_mut().find(|s| s.provider == provider) {
             Some(s) => {

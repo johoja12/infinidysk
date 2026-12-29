@@ -1553,7 +1553,8 @@ mod tests {
         );
         drop(open);
 
-        // Bounded range (`end < file_len`) must bypass the ramp and open full prefetch (80).
+        // A bounded range (`end < file_len`) opens the same way: rclone reads a whole file
+        // in long ones, and a full window (80) would starve the first segment.
         let bounded_trace = Arc::new(Trace::new(10_000));
         let mut bounded = Reader::new(
             &meta,
@@ -1572,8 +1573,8 @@ mod tests {
         drop(bounded);
         assert_eq!(
             queued(&bounded_trace).into_iter().max().unwrap(),
-            80,
-            "bounded archive read with set_end(end < file_len) must open full prefetch"
+            11,
+            "bounded archive read with set_end(end < file_len) must open small as well"
         );
     }
 }

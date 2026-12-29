@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{self, Probe};
+use infinidysk_core::wait::Watch;
 
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
@@ -247,7 +248,7 @@ enum CircuitRank {
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum WarmCoverageRank {
+enum CoverageRank {
     Ordinary,
     Poor,
 }
@@ -267,7 +268,9 @@ struct Preference {
     demoted: bool,
     probe_not_due: bool,
     saturated: bool,
-    warm_coverage: WarmCoverageRank,
+    /// Asked after its peers, because it most likely lacks the file this reader plays.
+    file_coverage: CoverageRank,
+    warm_coverage: CoverageRank,
     speed: SpeedRank,
     primary_load: usize,
     fallback_load: usize,
@@ -285,6 +288,8 @@ struct PreferenceQuery<'a> {
     avoid: Option<u32>,
     is_hedge: bool,
     ramping: bool,
+    /// The reader, which knows the providers that lack its file.
+    watch: Option<&'a Watch>,
     /// For a read a player waits for: each level's fastest [`Stats::pace`], by priority.
     fastest: Option<&'a HashMap<u32, u64>>,
 }
@@ -322,6 +327,7 @@ impl Entry {
             avoid,
             is_hedge,
             ramping,
+            watch,
             fastest,
         } = *query;
         let pool = &self.provider.pool;
@@ -354,7 +360,8 @@ impl Entry {
                 (!pool.background_ready(size), pool.busy_permille(), 0)
             }
         };
-        let hedge = if is_hedge && !saturated {
+        let lacking = stream && watch.is_some_and(|watch| watch.lacking(self.id));
+        let hedge = if is_hedge && !saturated && !lacking {
             match head.filter(|h| h.provider.priority == priority) {
                 Some(h) => HedgeRank::Ready {
                     demoted,
@@ -394,12 +401,17 @@ impl Entry {
             // peer cannot starve recovery. A ready hedge prefers a serving peer.
             probe_not_due: !due,
             saturated,
+            file_coverage: if lacking {
+                CoverageRank::Poor
+            } else {
+                CoverageRank::Ordinary
+            },
             // Prefer available peers whose recent warming requests found articles.
             // Keep low-coverage providers eligible for fallback in the same level.
             warm_coverage: if workload == Workload::Warm && self.stats.poor_warm_coverage() {
-                WarmCoverageRank::Poor
+                CoverageRank::Poor
             } else {
-                WarmCoverageRank::Ordinary
+                CoverageRank::Ordinary
             },
             speed,
             primary_load,
@@ -973,6 +985,7 @@ impl Client {
                     avoid: hint.connection,
                     is_hedge: true,
                     ramping: false,
+                    watch: None,
                     fastest: None,
                 })
             })
@@ -1821,6 +1834,7 @@ impl Client {
                 avoid: hint.connection,
                 is_hedge,
                 ramping,
+                watch: base.probe.as_ref().and_then(|probe| probe.watch.as_deref()),
                 fastest: fastest.as_ref(),
             };
             let mut order: Vec<_> = providers.iter().collect();
@@ -2367,6 +2381,60 @@ mod tests {
                 "{paces:?} ramping={ramping} blocking={blocking}"
             );
         }
+    }
+
+    /// The fast provider lacks the file. Only its first misses cost a round trip, a hedge
+    /// passes it over too, and it still serves what its peer lacks.
+    #[tokio::test]
+    async fn a_reader_stops_asking_a_provider_that_lacks_its_file_first() {
+        let corpus = Corpus::generate(1025, 8, 1024);
+        let fast = LoopbackServer::start(vec![corpus.articles[7].clone()])
+            .await
+            .unwrap();
+        let slow = LoopbackServer::start(corpus.articles[..7].to_vec())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let client = Client::new([provider(&fast, &downloads), provider(&slow, &downloads)]);
+        for (entry, millis) in client.snapshot().iter().zip([300, 1000]) {
+            entry
+                .stats
+                .transferred(1024 * 1024, Duration::from_millis(millis));
+        }
+        let watch = Arc::new(Watch::default());
+        let probe = |hedge| Probe {
+            trace: None,
+            wait: None,
+            watch: Some(Arc::clone(&watch)),
+            segment: 0,
+            hedge,
+            size: 1024,
+            held: None,
+        };
+        let demand = Demand::read_ahead();
+        let read = async |n: usize| {
+            let id = &corpus.articles[n].message_id;
+            client
+                .provider_stream_body_ramping(id, Some(&probe(false)), None, None, &demand, true)
+                .await
+                .unwrap();
+            fast.body_commands()
+        };
+        for (n, asked) in [(0, 1), (1, 2), (2, 3), (3, 3), (4, 3)] {
+            assert_eq!(read(n).await, asked, "article {n}");
+        }
+        let hint = HedgeHint {
+            provider: Some(client.snapshot()[1].id),
+            connection: None,
+        };
+        let id = &corpus.articles[5].message_id;
+        client
+            .provider_hedge_with(id, Some(&probe(true)), None, None, hint)
+            .await
+            .unwrap();
+        assert_eq!(fast.body_commands(), 3, "a hedge asks the peer as well");
+        assert_eq!(read(7).await, 4, "still a fallback");
+        assert!(!watch.lacking(client.snapshot()[0].id), "a hit clears it");
     }
 
     #[tokio::test]
