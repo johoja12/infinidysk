@@ -831,8 +831,9 @@ impl Vfs {
         self.client.shared_warming_window(ceiling)
     }
 
-    pub fn warming_drained(&self) -> bool {
-        self.client.warming_drained()
+    /// Warming replies still arriving, wanted or not.
+    pub fn warming_outstanding(&self) -> usize {
+        self.client.warming_outstanding()
     }
 
     pub fn native_cache(&self) -> Option<&Arc<infinidysk_native_cache::Cache>> {

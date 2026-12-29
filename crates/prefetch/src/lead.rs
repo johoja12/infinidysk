@@ -10,11 +10,13 @@ const RATE: u64 = 12_500_000;
 const MINIMUM_MS: u64 = 600_000;
 const RETAIN_MS: i64 = 120_000;
 const CHECK_MS: i64 = 5_000;
-pub(super) const LOOKAHEAD: u64 = 64 * BLOCK;
+// rclone opens successive ranges and can read a cached range in a burst. Keep
+// looking for the first hole well beyond a single warming turn.
+pub(super) const LOOKAHEAD: u64 = 256 * BLOCK;
 // A cold playback reader can consume the next block before a separate warming
 // reader has fetched and published it. Give warming space to finish its write.
 const PLAYBACK_RUNWAY: u64 = 4 * BLOCK;
-const MAX_PLAYBACK_RUNWAY: u64 = LOOKAHEAD - 8 * BLOCK;
+const MAX_PLAYBACK_RUNWAY: u64 = 56 * BLOCK;
 
 #[derive(Clone, Copy)]
 pub(super) struct PlaybackPosition {
@@ -209,7 +211,7 @@ mod tests {
     use super::*;
     #[test]
     fn lookahead_extends_contiguous_coverage_before_later_islands() {
-        let size = 200 * BLOCK;
+        let size = 300 * BLOCK;
         let coverage = [
             Coverage {
                 start: 0,
@@ -231,8 +233,34 @@ mod tests {
                 size,
                 &[Coverage {
                     start: 0,
-                    end: 65 * BLOCK
+                    end: 257 * BLOCK
                 }]
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn buffered_playback_keeps_priority_beyond_a_single_warming_window() {
+        let position = PlaybackPosition {
+            offset: 12 * BLOCK,
+            read_ahead_bytes: 0,
+            buffered: true,
+        };
+        let size = 300 * BLOCK;
+        let coverage = [Coverage {
+            start: 0,
+            end: 100 * BLOCK,
+        }];
+        assert_eq!(position.ahead(size, &coverage, true), Some(100 * BLOCK));
+        assert_eq!(
+            position.ahead(
+                size,
+                &[Coverage {
+                    start: 0,
+                    end: 12 * BLOCK + LOOKAHEAD,
+                }],
+                true,
             ),
             None
         );

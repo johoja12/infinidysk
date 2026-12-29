@@ -49,6 +49,9 @@ mod warming;
 const MB: u64 = 1_000_000;
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Wait after a refused warming step while something plays. The idle wait is a second,
+/// long enough for a thin cache lead to run out.
+const LEAD_RETRY: Duration = Duration::from_millis(200);
 /// Idle connections kept open to each primary-level provider, so a play after a
 /// pause skips the handshake.
 const WARM_FLOOR: usize = 2;
@@ -1240,7 +1243,13 @@ async fn serve_inner(
                     tokio::select! {
                         biased;
                         () = changed => Ok(false),
-                        result = prefetch.tick_window(&settings) => result,
+                        result = prefetch.tick_window(&settings) => match result {
+                            Ok(false) if settings.enabled && prefetch.playback_needs_lead() => {
+                                tokio::time::sleep(LEAD_RETRY).await;
+                                Ok(true)
+                            }
+                            result => result,
+                        },
                     }
                 },
             )

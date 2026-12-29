@@ -1200,6 +1200,318 @@ async fn idle_warming_keeps_the_lead_between_buffered_playback_reads() {
     assert_eq!(queue.status().await.jobs[0].verified_bytes, 0);
 }
 
+/// Recorded coverage. A lookup has a deadline, so on a busy machine it can miss a
+/// block that is there.
+async fn cached(cache: &Cache, key: &infinidysk_native_cache::Key, block: u64) -> bool {
+    let ranges = cache.coverage(key).await.unwrap();
+    ranges
+        .iter()
+        .any(|r| r.start <= block * BLOCK && (block + 1) * BLOCK <= r.end)
+}
+
+/// Providers send every requested reply, so dropping a lead's articles because some
+/// other file waits frees nothing and costs playback its next block.
+#[tokio::test]
+async fn a_wait_on_another_file_keeps_the_articles_a_lead_already_asked_for() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, server, _) =
+        fixture_geometry(&t, false, 0, 48, 1024 * 1024, 32).await;
+    let parent = vfs.db().item(item.parent.unwrap()).await.unwrap().unwrap();
+    let mut scanned = Item::child(&parent, "scanned-file.mkv", ItemKind::NzbFile).unwrap();
+    scanned.size = item.size;
+    let scanned_blob = BlobId::new();
+    scanned.meta_blob = Some(scanned_blob);
+    let metadata = vfs
+        .db()
+        .blob(item.meta_blob.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    vfs.db()
+        .insert(&[scanned.clone()], &[(scanned_blob, &metadata)])
+        .await
+        .unwrap();
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    assert!(
+        cache
+            .put(
+                &lease,
+                0,
+                bytes::Bytes::copy_from_slice(&corpus.data[..BLOCK_BYTES])
+            )
+            .await
+            .unwrap()
+    );
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let open = async |file: Item, client: &str| {
+        vfs.open(
+            &Node::Item(file),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: client.into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let mut player = open(item.clone(), "fixture-player").await;
+    player.read_exact(&mut [0]).await.unwrap();
+
+    // Articles 4 to 7 are the lead's next block. The scan waits on a later one.
+    let (lead_asked, lead_release) = server.hold_article(&corpus.articles[4].message_id);
+    let (scan_asked, scan_release) = server.hold_article(&corpus.articles[40].message_id);
+    let turn = {
+        let queue = Arc::clone(&queue);
+        tokio::spawn(async move { queue.tick(&settings()).await })
+    };
+    lead_asked.await.unwrap();
+    let mut scan = open(scanned, "fixture-scan").await;
+    let scan = tokio::spawn(async move {
+        scan.seek(SeekFrom::Start(10 * BLOCK)).await.unwrap();
+        scan.read_exact(&mut [0; 64]).await.unwrap();
+    });
+    scan_asked.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    // A second request may have answered the held article already.
+    let _ = lead_release.send(());
+    assert!(turn.await.unwrap().unwrap(), "the turn keeps its articles");
+    assert!(cached(&cache, &key, 1).await);
+    // A hedged second request may already have answered the scan.
+    let _ = scan_release.send(());
+    scan.await.unwrap();
+}
+
+/// A second request can answer for a slow provider, whose own reply then arrives much
+/// later. The turns after it must not wait for that.
+#[tokio::test]
+async fn one_late_reply_does_not_stop_the_next_lead_turns() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, server, _) =
+        fixture_geometry(&t, false, 0, 48, 1024 * 1024, 32).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    assert!(
+        cache
+            .put(
+                &lease,
+                0,
+                bytes::Bytes::copy_from_slice(&corpus.data[..BLOCK_BYTES])
+            )
+            .await
+            .unwrap()
+    );
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let mut player = vfs
+        .open(
+            &Node::Item(item.clone()),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    player.read_exact(&mut [0]).await.unwrap();
+
+    let (asked, release) = server.hold_article(&corpus.articles[4].message_id);
+    let turn = {
+        let queue = Arc::clone(&queue);
+        tokio::spawn(async move { queue.tick(&settings()).await })
+    };
+    asked.await.unwrap();
+    // The held reply never comes, so only a second request can finish this turn.
+    assert!(turn.await.unwrap().unwrap());
+    // A loaded machine may already have dropped the held connection.
+    assert!(vfs.warming_outstanding() <= 1, "at most the late reply");
+    for block in 2..5 {
+        assert!(queue.tick(&settings()).await.unwrap(), "turn for {block}");
+        assert!(cached(&cache, &key, block).await, "block {block}");
+    }
+    drop(release);
+}
+
+/// A scan keeps an unrelated handle open while the player empties its own buffer.
+#[tokio::test]
+async fn another_reader_does_not_take_the_lead_from_buffered_playback() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 48, 1024 * 1024, 32).await;
+    let parent = vfs.db().item(item.parent.unwrap()).await.unwrap().unwrap();
+    let mut scanned = Item::child(&parent, "scanned-file.mkv", ItemKind::NzbFile).unwrap();
+    scanned.size = item.size;
+    let scanned_blob = BlobId::new();
+    scanned.meta_blob = Some(scanned_blob);
+    let metadata = vfs
+        .db()
+        .blob(item.meta_blob.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    vfs.db()
+        .insert(&[scanned.clone()], &[(scanned_blob, &metadata)])
+        .await
+        .unwrap();
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    for block in 4..7 {
+        let offset = block * BLOCK_BYTES;
+        assert!(
+            cache
+                .put(
+                    &lease,
+                    block as u64,
+                    bytes::Bytes::copy_from_slice(&corpus.data[offset..offset + BLOCK_BYTES]),
+                )
+                .await
+                .unwrap()
+        );
+    }
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    for (file, priority) in [(&scanned, 40), (&item, 90)] {
+        let key = vfs.cache_key(file).await.unwrap();
+        let ranges = [Range {
+            start: 0,
+            end: key.size(),
+        }];
+        queue
+            .enqueue_automatic(Automatic {
+                item: file.id,
+                ranges: &ranges,
+                priority,
+                intent: Uuid::new_v4(),
+                revision: key.revision(),
+                scope: &"a".repeat(64),
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let open = async |file: Item| {
+        vfs.open(
+            &Node::Item(file),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    };
+    let mut player = open(item.clone()).await;
+    player.seek(SeekFrom::Start(4 * BLOCK)).await.unwrap();
+    player.read_exact(&mut vec![0; BLOCK_BYTES]).await.unwrap();
+    drop(player);
+    let mut scan = open(scanned).await;
+    scan.read_exact(&mut [0]).await.unwrap();
+
+    // Longer than a range reopen, well inside what the player has buffered.
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    for block in 7..10 {
+        assert!(queue.tick(&settings()).await.unwrap());
+        assert!(cached(&cache, &key, block).await, "block {block}");
+    }
+    assert!(!cached(&cache, &key, 0).await);
+}
+
+#[tokio::test]
+async fn unrelated_warming_gets_one_block_while_playback_builds_its_lead() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 64, 1024 * 1024, 32).await;
+    let parent = vfs.db().item(item.parent.unwrap()).await.unwrap().unwrap();
+    let mut other = Item::child(&parent, "other-file.mkv", ItemKind::NzbFile).unwrap();
+    other.size = item.size;
+    let other_blob = BlobId::new();
+    other.meta_blob = Some(other_blob);
+    let metadata = vfs
+        .db()
+        .blob(item.meta_blob.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    vfs.db()
+        .insert(&[other.clone()], &[(other_blob, &metadata)])
+        .await
+        .unwrap();
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    assert!(
+        cache
+            .put(
+                &lease,
+                0,
+                bytes::Bytes::copy_from_slice(&corpus.data[..BLOCK_BYTES])
+            )
+            .await
+            .unwrap()
+    );
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    queue
+        .enqueue_automatic(Automatic {
+            item: item.id,
+            ranges: &[Range {
+                start: 0,
+                end: key.size(),
+            }],
+            priority: 90,
+            intent: Uuid::new_v4(),
+            revision: key.revision(),
+            scope: &"a".repeat(64),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let unrelated = enqueue(&queue, &other).await;
+    let mut reader = vfs
+        .open(
+            &Node::Item(item),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    reader.read_exact(&mut [0]).await.unwrap();
+
+    for block in 1..=3 {
+        assert!(queue.tick(&settings()).await.unwrap());
+        assert!(cached(&cache, &key, block).await);
+    }
+    assert!(queue.tick_window(&settings()).await.unwrap());
+    let status = queue.status().await;
+    let job = status
+        .jobs
+        .iter()
+        .find(|job| job.id == unrelated.id)
+        .unwrap();
+    assert_eq!(job.verified_bytes, BLOCK);
+    // The lead is still thin, so the next fairness turn does not come round this soon.
+    for block in 4..14 {
+        assert!(queue.tick(&settings()).await.unwrap());
+        assert!(cached(&cache, &key, block).await, "block {block}");
+    }
+}
+
 #[tokio::test]
 async fn full_file_warm_bridges_a_nearby_hole_to_extend_contiguous_playback() {
     let t = Temp::new();

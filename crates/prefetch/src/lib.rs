@@ -13,7 +13,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{
     Arc, PoisonError,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
 };
 use std::time::{Duration, Instant, SystemTime};
 
@@ -42,16 +42,26 @@ const LEAD_WARM_ARTICLES: usize = 32;
 const EXPANDED_LEAD_WARM_ARTICLES: usize = 64;
 const EXPANDED_LEAD_WARM_BLOCKS: u64 = 16;
 // The shared provider budget bounds article concurrency. Bound the byte
-// range separately so the largest turn fits one playback lookahead.
+// range separately from the playback lead target.
 const LARGE_LEAD_WARM_ARTICLES: usize = 128;
 const LARGE_LEAD_WARM_BLOCKS: u64 = 32;
-const MAX_LEAD_WARM_BLOCKS: u64 = lead::LOOKAHEAD / BLOCK;
+const MAX_LEAD_WARM_BLOCKS: u64 = 64;
+const SHORT_PLAYBACK_LEAD: u64 = MAX_LEAD_WARM_BLOCKS * BLOCK;
+/// Below this lead, one slow block for another job can outlast what playback has left.
+const THIN_PLAYBACK_LEAD: u64 = 16 * BLOCK;
+/// Other work still gets a block this often while the lead stays thin.
+const THIN_LEAD_OTHER_WORK_MS: i64 = 30_000;
 const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
+/// Late replies a new turn may start with. When a second request has answered for a slow
+/// provider, its own reply can take many seconds more, and must not stop all warming. A
+/// cancelled window leaves more than this and still drains first.
+const WARM_STRAGGLERS: usize = 8;
 const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
 // A buffered client can keep playing for tens of seconds after its origin
-// handle closes. Keep its cursor for idle warming without holding shared mode.
-const IDLE_LEAD_GRACE: Duration = Duration::from_secs(45);
+// handle closes. Keep its cursor that long, whatever else is being read, without
+// holding shared mode for it.
+const LEAD_CURSOR_GRACE: Duration = Duration::from_secs(45);
 const LEAD_WARM_BLOCKS: u64 = 8;
 const MAX_LEAD_TURNS: usize = 3;
 /// Blocks a lead turn may write at once while it keeps reading. The default
@@ -350,15 +360,18 @@ struct Pressure {
 
 // A brief wait can be a local cache read. Pinning the whole next turn to
 // two articles can drain the very lead that keeps this reader off the wire.
+// Any reader's brief wait would pin it, and a cold scan always has one: a
+// waiting read keeps its place ahead of warming and its provider reserve.
 // A matching lead can keep filling through a slower read only while
 // the blocking lane and provider reserve are free.
 // Otherwise a provider slower than 250 ms can lose every attempted block.
 fn relevant_wait(
     wait: Duration,
-    same_file_lead: bool,
+    leading: bool,
+    same_file: bool,
     spare: impl FnOnce() -> bool,
 ) -> Option<Duration> {
-    if same_file_lead && (wait < HOLD_WARMING_AFTER || (wait < MAX_LEAD_WAIT && spare())) {
+    if leading && (wait < HOLD_WARMING_AFTER || (same_file && wait < MAX_LEAD_WAIT && spare())) {
         None
     } else {
         Some(wait)
@@ -373,6 +386,8 @@ pub struct Queue {
     step: Arc<Mutex<()>>,
     automatic_turn: AtomicUsize,
     lead_turns: AtomicUsize,
+    /// When work other than a playback lead last had a turn, in wall-clock milliseconds.
+    other_turn_at: AtomicI64,
     last_turn_manual: AtomicBool,
     needs_gap_compaction: AtomicBool,
     gap_sweep_cursor: AtomicUsize,
@@ -450,6 +465,7 @@ impl Queue {
             step: Arc::new(Mutex::new(())),
             automatic_turn: AtomicUsize::new(0),
             lead_turns: AtomicUsize::new(0),
+            other_turn_at: AtomicI64::new(0),
             last_turn_manual: AtomicBool::new(false),
             needs_gap_compaction: AtomicBool::new(true),
             gap_sweep_cursor: AtomicUsize::new(0),
@@ -1131,7 +1147,7 @@ impl Queue {
                 continue;
             };
             let same_file = full_file_lead == Some(session.item);
-            let wait = relevant_wait(wait, same_file, || {
+            let wait = relevant_wait(wait, full_file_lead.is_some(), same_file, || {
                 self.vfs.shared_warming_window(SHARED_WARM_ARTICLES) == SHARED_WARM_ARTICLES
             });
             let longest = if same_file {
@@ -1163,33 +1179,27 @@ impl Queue {
     }
 
     fn playback_positions(&self) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
-        self.reader_positions(false, PLAYBACK_REOPEN_GRACE)
+        self.reader_positions(false)
     }
 
     /// Where this file is being read. Playback wins over a bulk transfer, but a bulk
     /// transfer still has a cursor: without one its full-file job would restart its
     /// sweep at the first unverified block, far behind the reader.
-    fn cursor(
-        &self,
-        item: ItemId,
-        size: u64,
-        lead_grace: Duration,
-    ) -> Option<lead::PlaybackPosition> {
+    fn cursor(&self, item: ItemId, size: u64) -> Option<lead::PlaybackPosition> {
         let key = (item, size);
-        self.reader_positions(false, lead_grace)
+        self.playback_positions()
             .remove(&key)
-            .or_else(|| {
-                self.reader_positions(true, PLAYBACK_REOPEN_GRACE)
-                    .remove(&key)
-            })
+            .or_else(|| self.reader_positions(true).remove(&key))
     }
 
     /// Earliest position per file, of either playback readers or bulk transfers.
-    fn reader_positions(
-        &self,
-        bulk: bool,
-        reopen_grace: Duration,
-    ) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
+    fn reader_positions(&self, bulk: bool) -> HashMap<(ItemId, u64), lead::PlaybackPosition> {
+        // A closed copy has no buffered viewer behind it.
+        let grace = if bulk {
+            PLAYBACK_REOPEN_GRACE
+        } else {
+            LEAD_CURSOR_GRACE
+        };
         let reads = self.vfs.sessions().open();
         let demand = self.demand.lock().unwrap_or_else(PoisonError::into_inner);
         let now = Instant::now();
@@ -1218,22 +1228,32 @@ impl Queue {
         }
         // Keep the last cursor between reads. An open handle always wins over
         // a previously closed one.
-        for read in self.vfs.sessions().recently_closed_playback(reopen_grace) {
+        for read in self.vfs.sessions().recently_closed_playback(grace) {
             if Self::resumable(&read) && demand.bulk(&read.client, read.item, now) == bulk {
+                let reopening = read
+                    .closed_at
+                    .and_then(|at| at.elapsed().ok())
+                    .is_some_and(|age| age <= PLAYBACK_REOPEN_GRACE);
                 positions
                     .entry((read.item, read.size))
                     .or_insert(lead::PlaybackPosition {
                         offset: read.position,
                         read_ahead_bytes: 0,
-                        buffered: reopen_grace == IDLE_LEAD_GRACE,
+                        buffered: !reopening,
                     });
             }
         }
         positions
     }
 
+    /// Whether something is being played or was moments ago. A refused step should be
+    /// tried again soon: the lead drains while the worker sleeps.
+    pub fn playback_needs_lead(&self) -> bool {
+        !self.playback_positions().is_empty()
+    }
+
     /// Whether the active turn must end. `hold` tells its reader to stop asking for more
-    /// while playback waits on the file this turn leads.
+    /// while any playback waits during a turn that leads a file.
     fn warming_interrupted(
         &self,
         started: WarmingMode,
@@ -1244,7 +1264,14 @@ impl Queue {
         let held = |wait: Option<Duration>| wait.is_some_and(|wait| wait >= HOLD_WARMING_AFTER);
         // The articles in flight are the next ones this reader needs, and dropping them
         // frees nothing: providers send every requested reply before a new turn may start.
-        hold.store(held(pressure.lead_wait), Ordering::Relaxed);
+        // That holds whichever file the waiting reader is on.
+        if lead.is_some() {
+            hold.store(
+                held(pressure.lead_wait) || held(pressure.other_wait),
+                Ordering::Relaxed,
+            );
+            return false;
+        }
         // A transient permit waiter can close admission for the next window
         // without discarding a block already in flight. The provider still
         // gives waiting foreground requests priority over warming.
@@ -1279,11 +1306,11 @@ impl Queue {
         {
             return Ok(false);
         }
-        if mode != WarmingMode::Idle && !self.vfs.warming_drained() {
+        if mode != WarmingMode::Idle && self.vfs.warming_outstanding() > WARM_STRAGGLERS {
             // Short drains between windows should not pay the worker's full idle
-            // delay. Keep admission closed until every old ticket is released.
+            // delay. Keep admission closed until nearly every old ticket is released.
             let drained = tokio::time::timeout(WARM_DRAIN_GRACE, async {
-                while !self.vfs.warming_drained() {
+                while self.vfs.warming_outstanding() > WARM_STRAGGLERS {
                     tokio::time::sleep(WARM_DRAIN_POLL).await;
                 }
             })
@@ -1295,12 +1322,7 @@ impl Queue {
         }
         settings.validate()?;
         let now = now_ms();
-        let lead_grace = if mode == WarmingMode::Idle {
-            IDLE_LEAD_GRACE
-        } else {
-            PLAYBACK_REOPEN_GRACE
-        };
-        let positions = self.reader_positions(false, lead_grace);
+        let positions = self.playback_positions();
         let mut permitted_leads = HashSet::new();
         if mode == WarmingMode::Held {
             for &(item, _) in positions.keys() {
@@ -1317,7 +1339,7 @@ impl Queue {
         }
         let mut lead = self.lead.lock().await;
         let snapshot = lead.refresh(&self.db, &self.vfs, &positions).await;
-        let selected = {
+        let (selected, short_lead) = {
             let mut current = self.lock_ledger().await?;
             if current.paused {
                 return Ok(false);
@@ -1365,35 +1387,45 @@ impl Queue {
                 now,
                 &snapshot.frontiers,
                 &positions,
-                if mode == WarmingMode::Held {
+            );
+            let short_lead = priority
+                .filter(|(_, distance)| *distance < SHORT_PLAYBACK_LEAD)
+                .map(|(job, _)| job.id);
+            let job = priority
+                .filter(|(job, distance)| {
                     // The regular rotation cannot do source work during a hold.
-                    0
-                } else {
-                    self.lead_turns.load(Ordering::Relaxed)
-                },
-            );
-            let job = priority.map_or_else(
-                || {
-                    if mode == WarmingMode::Held {
-                        return None;
-                    }
-                    select_job(
-                        &next.jobs,
-                        now,
-                        &snapshot.protected,
-                        self.automatic_turn.load(Ordering::Relaxed),
-                        self.last_turn_manual.load(Ordering::Relaxed),
-                    )
-                    .map(|(job, turn)| (job.clone(), Some(turn)))
-                },
-                |job| Some((job.clone(), None)),
-            );
+                    mode == WarmingMode::Held
+                        || self.lead_turns.load(Ordering::Relaxed) < MAX_LEAD_TURNS
+                        || (*distance < THIN_PLAYBACK_LEAD
+                            // A scan's own job never has a lead to protect.
+                            && job.family != Family::Read
+                            // A clock set back must not hide other work for longer.
+                            && (0..THIN_LEAD_OTHER_WORK_MS).contains(
+                                &now.saturating_sub(self.other_turn_at.load(Ordering::Relaxed)),
+                            ))
+                })
+                .map_or_else(
+                    || {
+                        if mode == WarmingMode::Held {
+                            return None;
+                        }
+                        select_job(
+                            &next.jobs,
+                            now,
+                            &snapshot.protected,
+                            self.automatic_turn.load(Ordering::Relaxed),
+                            self.last_turn_manual.load(Ordering::Relaxed),
+                        )
+                        .map(|(job, turn)| (job.clone(), Some(turn)))
+                    },
+                    |(job, _)| Some((job.clone(), None)),
+                );
             if dirty {
                 self.save(&mut current, next).await?;
             }
             self.needs_gap_compaction.store(false, Ordering::Relaxed);
             drop(current);
-            job
+            (job, short_lead)
         };
         let Some((mut job, next_turn)) = selected else {
             return Ok(false);
@@ -1403,6 +1435,7 @@ impl Queue {
         // round robin where it was, so no lane loses its turn.
         if let Some(next_turn) = next_turn {
             self.lead_turns.store(0, Ordering::Relaxed);
+            self.other_turn_at.store(now, Ordering::Relaxed);
             self.last_turn_manual
                 .store(job.automatic_scope.is_none(), Ordering::Relaxed);
             self.automatic_turn.store(next_turn, Ordering::Relaxed);
@@ -1441,7 +1474,7 @@ impl Queue {
         let mut offset = job.offset;
         let full_file = full_file_warm(&job);
         let live_frontier = (next_turn.is_none() || full_file)
-            .then(|| self.cursor(ItemId(job.item), job.size, lead_grace))
+            .then(|| self.cursor(ItemId(job.item), job.size))
             .flatten();
         let serving_lead = if let Some(position) = live_frontier
             && let Ok(coverage) = cache.coverage(&key).await
@@ -1496,6 +1529,13 @@ impl Queue {
         if self.warming_interrupted(mode, active_lead, &hold) || hold.load(Ordering::Relaxed) {
             return Ok(false);
         }
+        // Keep the fairness turn, but don't spend a whole source window on
+        // unrelated work while playback has only a short cache lead.
+        let blocks = if short_lead.is_some_and(|lead_job| lead_job != job.id) {
+            1
+        } else {
+            blocks
+        };
         let (shared_window, blocks) = match mode {
             WarmingMode::Held => return Ok(false),
             WarmingMode::Shared(window) => {
@@ -2077,7 +2117,7 @@ impl Rolling {
     fn follows(&mut self, position: u64, offset: u64) -> bool {
         let follows = position.saturating_add(BLOCK) >= self.cursor
             && position < offset.saturating_add(self.step())
-            && offset <= position.saturating_add(2 * lead::LOOKAHEAD);
+            && offset <= position.saturating_add(2 * SHORT_PLAYBACK_LEAD);
         self.cursor = position;
         follows
     }
@@ -2173,11 +2213,7 @@ fn select_lead_job<'a>(
     now: i64,
     frontiers: &HashMap<ItemId, lead::Frontier>,
     positions: &HashMap<(ItemId, u64), lead::PlaybackPosition>,
-    lead_turns: usize,
-) -> Option<&'a Job> {
-    if lead_turns >= MAX_LEAD_TURNS {
-        return None;
-    }
+) -> Option<(&'a Job, u64)> {
     jobs.filter(|job| runnable(job, now))
         .filter_map(|job| {
             let item = ItemId(job.item);
@@ -2186,8 +2222,11 @@ fn select_lead_job<'a>(
             (job.size == frontier.size && can_extend_lead(job, frontier.offset))
                 .then_some((job, frontier.offset.saturating_sub(position.offset)))
         })
+        // A scan or copy always sits at the end of its cache. Its lead is the thinnest,
+        // but the file someone is watching has the higher priority.
         .min_by_key(|(job, distance)| {
             (
+                std::cmp::Reverse(job.priority),
                 *distance,
                 !full_file_warm(job),
                 job.updated_at,
@@ -2195,7 +2234,6 @@ fn select_lead_job<'a>(
                 job.id,
             )
         })
-        .map(|(job, _)| job)
 }
 
 fn select_job<'a>(
@@ -2620,7 +2658,7 @@ mod scheduling_tests {
     }
 
     #[test]
-    fn thin_playback_lead_gets_a_bounded_burst_before_normal_rotation() {
+    fn thin_playback_lead_beats_queue_priority() {
         let unrelated = job(Family::Plex, 100, 1);
         let mut playing = job(Family::Plex, 10, 2);
         playing.automatic_scope = None;
@@ -2642,19 +2680,56 @@ mod scheduling_tests {
             },
         )]);
         let jobs = [unrelated, playing];
-        let selected =
-            |turn| select_lead_job(jobs.iter(), 10, &frontiers, &positions, turn).map(|j| j.id);
-        for turn in 0..MAX_LEAD_TURNS {
-            assert_eq!(selected(turn), Some(jobs[1].id));
-        }
-        assert_eq!(selected(MAX_LEAD_TURNS), None);
+        assert_eq!(
+            select_lead_job(jobs.iter(), 10, &frontiers, &positions)
+                .map(|(job, distance)| (job.id, distance)),
+            Some((jobs[1].id, BLOCK))
+        );
         assert_eq!(
             select_job(&jobs, 10, &HashSet::new(), 0, true).map(|(j, _)| j.id),
             Some(jobs[0].id)
         );
-        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &HashMap::new(), 0).is_none());
+        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &HashMap::new()).is_none());
         frontiers.get_mut(&item).unwrap().offset = 3 * BLOCK;
-        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &positions, 0).is_none());
+        assert!(select_lead_job(jobs.iter(), 10, &frontiers, &positions).is_none());
+    }
+
+    #[test]
+    fn a_scan_at_the_end_of_its_cache_does_not_outrank_playback() {
+        // A scan reads as fast as it can, so its own lead is always the thinnest.
+        let scan = job(Family::Read, 40, 1);
+        let playing = job(Family::Plex, 90, 2);
+        let second_player = job(Family::Plex, 90, 3);
+        let mut frontiers = HashMap::new();
+        let mut positions = HashMap::new();
+        for (job, offset) in [(&scan, 1), (&playing, 3), (&second_player, 2)] {
+            let item = ItemId(job.item);
+            frontiers.insert(
+                item,
+                lead::Frontier {
+                    offset: offset * BLOCK,
+                    size: job.size,
+                },
+            );
+            positions.insert(
+                (item, job.size),
+                lead::PlaybackPosition {
+                    offset: BLOCK,
+                    read_ahead_bytes: 0,
+                    buffered: false,
+                },
+            );
+        }
+        let chosen = |jobs: &[&Job]| {
+            select_lead_job(jobs.iter().copied(), 10, &frontiers, &positions).map(|(j, _)| j.id)
+        };
+        assert_eq!(chosen(&[&scan, &playing]), Some(playing.id));
+        assert_eq!(
+            chosen(&[&scan, &playing, &second_player]),
+            Some(second_player.id),
+            "equal priorities still go to the thinnest lead"
+        );
+        assert_eq!(chosen(&[&scan]), Some(scan.id));
     }
 
     #[test]
@@ -2867,24 +2942,32 @@ mod warming_mode_tests {
         );
     }
     #[test]
-    fn only_the_matching_full_file_lead_can_ignore_a_brief_read_wait() {
+    fn only_a_full_file_lead_ignores_brief_read_waits() {
         let brief = Duration::from_millis(100);
-        assert_eq!(relevant_wait(brief, true, || false), None);
-        assert_eq!(relevant_wait(brief, false, || true), Some(brief));
+        assert_eq!(relevant_wait(brief, true, true, || false), None);
         assert_eq!(
-            relevant_wait(HOLD_WARMING_AFTER, true, || false),
-            Some(HOLD_WARMING_AFTER)
+            relevant_wait(brief, true, false, || false),
+            None,
+            "a scan's brief waits do not pin the lead to two articles"
         );
+        assert_eq!(relevant_wait(brief, false, false, || true), Some(brief));
+        for same_file in [true, false] {
+            assert_eq!(
+                relevant_wait(HOLD_WARMING_AFTER, true, same_file, || false),
+                Some(HOLD_WARMING_AFTER)
+            );
+        }
     }
 
     #[test]
     fn a_slow_read_can_only_share_a_matching_lead_with_spare_capacity() {
         let slow = Duration::from_millis(500);
-        assert_eq!(relevant_wait(slow, true, || true), None);
-        assert_eq!(relevant_wait(slow, true, || false), Some(slow));
-        assert_eq!(relevant_wait(slow, false, || true), Some(slow));
+        assert_eq!(relevant_wait(slow, true, true, || true), None);
+        assert_eq!(relevant_wait(slow, true, true, || false), Some(slow));
+        assert_eq!(relevant_wait(slow, true, false, || true), Some(slow));
+        assert_eq!(relevant_wait(slow, false, false, || true), Some(slow));
         assert_eq!(
-            relevant_wait(MAX_LEAD_WAIT, true, || true),
+            relevant_wait(MAX_LEAD_WAIT, true, true, || true),
             Some(MAX_LEAD_WAIT)
         );
     }
@@ -3093,9 +3176,7 @@ mod bulk_cursor_tests {
             "warming need not yield"
         );
         assert_eq!(
-            queue
-                .cursor(item.id, size, PLAYBACK_REOPEN_GRACE)
-                .map(|p| p.offset),
+            queue.cursor(item.id, size).map(|p| p.offset),
             Some(size / 2 + 1),
             "its own full-file job still extends from the reader"
         );
