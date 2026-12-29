@@ -356,15 +356,18 @@ struct Pressure {
 
 // A brief wait can be a local cache read. Pinning the whole next turn to
 // two articles can drain the very lead that keeps this reader off the wire.
+// Any reader's brief wait would pin it, and a cold scan always has one: a
+// waiting read keeps its place ahead of warming and its provider reserve.
 // A matching lead can keep filling through a slower read only while
 // the blocking lane and provider reserve are free.
 // Otherwise a provider slower than 250 ms can lose every attempted block.
 fn relevant_wait(
     wait: Duration,
-    same_file_lead: bool,
+    leading: bool,
+    same_file: bool,
     spare: impl FnOnce() -> bool,
 ) -> Option<Duration> {
-    if same_file_lead && (wait < HOLD_WARMING_AFTER || (wait < MAX_LEAD_WAIT && spare())) {
+    if leading && (wait < HOLD_WARMING_AFTER || (same_file && wait < MAX_LEAD_WAIT && spare())) {
         None
     } else {
         Some(wait)
@@ -1140,7 +1143,7 @@ impl Queue {
                 continue;
             };
             let same_file = full_file_lead == Some(session.item);
-            let wait = relevant_wait(wait, same_file, || {
+            let wait = relevant_wait(wait, full_file_lead.is_some(), same_file, || {
                 self.vfs.shared_warming_window(SHARED_WARM_ARTICLES) == SHARED_WARM_ARTICLES
             });
             let longest = if same_file {
@@ -2935,24 +2938,32 @@ mod warming_mode_tests {
         );
     }
     #[test]
-    fn only_the_matching_full_file_lead_can_ignore_a_brief_read_wait() {
+    fn only_a_full_file_lead_ignores_brief_read_waits() {
         let brief = Duration::from_millis(100);
-        assert_eq!(relevant_wait(brief, true, || false), None);
-        assert_eq!(relevant_wait(brief, false, || true), Some(brief));
+        assert_eq!(relevant_wait(brief, true, true, || false), None);
         assert_eq!(
-            relevant_wait(HOLD_WARMING_AFTER, true, || false),
-            Some(HOLD_WARMING_AFTER)
+            relevant_wait(brief, true, false, || false),
+            None,
+            "a scan's brief waits do not pin the lead to two articles"
         );
+        assert_eq!(relevant_wait(brief, false, false, || true), Some(brief));
+        for same_file in [true, false] {
+            assert_eq!(
+                relevant_wait(HOLD_WARMING_AFTER, true, same_file, || false),
+                Some(HOLD_WARMING_AFTER)
+            );
+        }
     }
 
     #[test]
     fn a_slow_read_can_only_share_a_matching_lead_with_spare_capacity() {
         let slow = Duration::from_millis(500);
-        assert_eq!(relevant_wait(slow, true, || true), None);
-        assert_eq!(relevant_wait(slow, true, || false), Some(slow));
-        assert_eq!(relevant_wait(slow, false, || true), Some(slow));
+        assert_eq!(relevant_wait(slow, true, true, || true), None);
+        assert_eq!(relevant_wait(slow, true, true, || false), Some(slow));
+        assert_eq!(relevant_wait(slow, true, false, || true), Some(slow));
+        assert_eq!(relevant_wait(slow, false, false, || true), Some(slow));
         assert_eq!(
-            relevant_wait(MAX_LEAD_WAIT, true, || true),
+            relevant_wait(MAX_LEAD_WAIT, true, true, || true),
             Some(MAX_LEAD_WAIT)
         );
     }
