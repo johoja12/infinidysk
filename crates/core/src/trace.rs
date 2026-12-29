@@ -578,13 +578,17 @@ impl Probe {
             Some(watch),
             Step::Done {
                 provider,
-                outcome: Outcome::Retrieved,
+                outcome,
                 bytes,
                 ..
             },
         ) = (&self.watch, step)
         {
-            watch.supply(provider, bytes);
+            match outcome {
+                Outcome::Retrieved => watch.supply(provider, bytes),
+                Outcome::NotFound => watch.miss(provider),
+                Outcome::Cancelled | Outcome::NotRetrieved(_) => {}
+            }
         }
     }
 
@@ -1133,6 +1137,41 @@ mod tests {
             bytes: articles * 100,
         };
         assert_eq!(watch.supplied(), [supplied(2, 2), supplied(0, 1)]);
+    }
+
+    #[test]
+    fn a_provider_lacks_a_file_after_misses_in_a_row_until_it_delivers() {
+        let watch = Arc::new(Watch::default());
+        let probe = Probe {
+            trace: None,
+            wait: None,
+            watch: Some(Arc::clone(&watch)),
+            segment: 0,
+            hedge: false,
+            size: 0,
+            held: None,
+        };
+        let done = |outcome| {
+            probe.step(Step::Done {
+                provider: 1,
+                outcome,
+                bytes: 100,
+                decode_ns: 0,
+            });
+            watch.lacking(1)
+        };
+        assert!(!done(Outcome::NotFound));
+        assert!(!done(Outcome::NotFound));
+        assert!(!done(Outcome::Retrieved), "a hit starts over");
+        assert!(!done(Outcome::NotFound));
+        assert!(!done(Outcome::NotFound));
+        assert!(
+            !done(Outcome::NotRetrieved(Reason::Timeout)),
+            "a fault is no answer"
+        );
+        assert!(done(Outcome::NotFound));
+        assert!(!watch.lacking(0), "each provider on its own");
+        assert!(!done(Outcome::Retrieved));
     }
 
     #[test]
