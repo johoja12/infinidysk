@@ -76,10 +76,12 @@ const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
 /// least [`MIN_HEDGE_DELAY`], is raced by a duplicate once a later segment has arrived,
 /// or sooner while it still waits for a response and the preferred provider has room.
 const HEDGE_FACTOR: u32 = 2;
-/// Once this many later segments, and at least half of the window, have arrived, the head
-/// is raced after [`MIN_HEDGE_DELAY`]. The median lags behind: right after opening it
-/// holds one or two slow fetches, and twice that is seconds.
+/// Once this many of the next [`NEIGHBOURS`] segments have arrived, the head is raced
+/// after [`MIN_HEDGE_DELAY`]. The median lags behind: right after opening it holds one or
+/// two slow fetches, and twice that is seconds. Only the nearest ones count, because they
+/// started with the head; most of a window that just grew has barely started.
 const OUTRUN: usize = 4;
+const NEIGHBOURS: usize = 8;
 const MIN_HEDGE_DELAY: Duration = Duration::from_millis(500);
 /// Shortest silence that makes a body transfer hedgeable. A live provider sends a
 /// body in small, steady reads; a longer gap is a lost connection or a stuck provider.
@@ -1678,19 +1680,14 @@ impl SegmentReader {
         let is_due = !ineligible && !cooling && stalled_for >= threshold;
         let can_use_spare = view
             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
-        let finished = self
-            .pending
-            .iter()
-            .skip(1)
-            .filter(|f| f.task.is_finished())
-            .count();
-        let later_finished = finished > 0;
-        let outlier_after =
-            if !shared_warm && finished >= OUTRUN && finished * 2 >= self.pending.len() - 1 {
-                MIN_HEDGE_DELAY
-            } else {
-                delay
-            };
+        let later_finished = self.pending.iter().skip(1).any(|f| f.task.is_finished());
+        let neighbours = self.pending.iter().skip(1).take(NEIGHBOURS);
+        let overtaken = neighbours.filter(|f| f.task.is_finished()).count() >= OUTRUN;
+        let outlier_after = if overtaken && !shared_warm {
+            MIN_HEDGE_DELAY
+        } else {
+            delay
+        };
         let pacing = view.is_some_and(|v| v.pacing);
         // Measure unpaced provider-wire time over the active provider attempt (`from`),
         // excluding local gate/admission/budget/permit waits and local bandwidth pacing,

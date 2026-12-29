@@ -891,37 +891,43 @@ async fn a_stalled_segment_is_hedged_instead_of_blocking_the_reader() {
     assert!(provider >= summary.longest_stall_ns / 2, "{summary:?}");
 }
 
-/// Slow opening articles make twice the median seconds long. A head that most of the
-/// window has overtaken must not wait for that.
+/// Slow opening articles make twice the median seconds long. A head that its nearest
+/// neighbours have overtaken must not wait for that, however wide the window is.
 #[tokio::test]
-async fn a_head_overtaken_by_most_of_the_window_is_hedged_before_twice_the_median() {
+async fn a_head_overtaken_by_its_neighbours_is_hedged_before_twice_the_median() {
     const DELAY: Duration = Duration::from_millis(800);
-    let corpus = Corpus::generate(1025, 12, ARTICLE_SIZE);
-    let impairment = Impairment {
-        response_delay: DELAY,
-        ..Impairment::default()
-    };
-    let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
-        .await
-        .unwrap();
-    let (_asked, release) = server.hold_article(&corpus.articles[1].message_id);
-    let (client, layout) = setup_sized(&corpus, &[&server], Duration::from_secs(5), 16);
-    let trace = Arc::new(Trace::new(10_000));
-    let mut reader = SegmentReader::new(client, layout, 8).with_trace(Arc::clone(&trace));
-    let mut data = vec![0; 2 * ARTICLE_SIZE];
-    reader.read_exact(&mut data).await.unwrap();
-    assert!(data == corpus.data[..data.len()]);
-    let hedged = trace
-        .records()
-        .0
-        .iter()
-        .find_map(|r| matches!(r.event, Event::Hedge { segment: 1 }).then_some(r.at_ns))
-        .expect("the held article is hedged");
-    assert!(
-        Duration::from_nanos(hedged) < DELAY * 7 / 4,
-        "hedged after {hedged} ns"
-    );
-    drop(release);
+    let corpus = Corpus::generate(1025, 40, ARTICLE_SIZE);
+    for window in [8, 30] {
+        let impairment = Impairment {
+            response_delay: DELAY,
+            ..Impairment::default()
+        };
+        let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+            .await
+            .unwrap();
+        // The head is stuck, and so is everything in the window past its neighbours.
+        let held: Vec<_> = std::iter::once(1)
+            .chain(8..40)
+            .map(|n| server.hold_article(&corpus.articles[n].message_id))
+            .collect();
+        let (client, layout) = setup_sized(&corpus, &[&server], Duration::from_secs(5), 48);
+        let trace = Arc::new(Trace::new(10_000));
+        let mut reader = SegmentReader::new(client, layout, window).with_trace(Arc::clone(&trace));
+        let mut data = vec![0; 2 * ARTICLE_SIZE];
+        reader.read_exact(&mut data).await.unwrap();
+        assert!(data == corpus.data[..data.len()]);
+        let hedged = trace
+            .records()
+            .0
+            .iter()
+            .find_map(|r| matches!(r.event, Event::Hedge { segment: 1 }).then_some(r.at_ns))
+            .expect("the held article is hedged");
+        assert!(
+            Duration::from_nanos(hedged) < DELAY * 7 / 4,
+            "window {window}: hedged after {hedged} ns"
+        );
+        drop(held);
+    }
 }
 
 #[tokio::test]
