@@ -432,6 +432,8 @@ struct Inner {
     article_repairing: HashSet<String>,
     recent: VecDeque<Playback>,
     open: Vec<Arc<Session>>,
+    /// Files that need the providers now; readers of any other file yield to them.
+    preferred: HashSet<ItemId>,
     playback: RecentReads,
     /// Newest last.
     finished: VecDeque<Arc<Session>>,
@@ -719,6 +721,19 @@ impl Sessions {
             .filter(|d| !d.is_zero())
     }
 
+    /// Readers of every other file keep a small read-ahead window until this is called
+    /// again. An empty set lifts that. New readers follow it from their first read:
+    /// clients such as rclone reopen a file every few seconds.
+    pub fn prefer(&self, items: HashSet<ItemId>) {
+        let mut inner = self.lock();
+        for session in &inner.open {
+            session
+                .watch
+                .set_yields(!items.is_empty() && !items.contains(&session.item));
+        }
+        inner.preferred = items;
+    }
+
     pub fn open(&self) -> Vec<Arc<Session>> {
         self.lock().open.clone()
     }
@@ -821,6 +836,9 @@ impl Sessions {
             requests: Mutex::default(),
             handle: OnceLock::new(),
         });
+        session
+            .watch
+            .set_yields(!inner.preferred.is_empty() && !inner.preferred.contains(&item));
         inner.open.push(Arc::clone(&session));
         inner.started.send_replace(());
         drop(inner);

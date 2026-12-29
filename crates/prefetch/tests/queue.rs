@@ -1287,6 +1287,93 @@ async fn a_wait_on_another_file_keeps_the_articles_a_lead_already_asked_for() {
     scan.await.unwrap();
 }
 
+/// A scan takes an equal share of the providers, which leaves a cold film short.
+#[tokio::test]
+async fn other_readers_yield_only_while_the_watched_file_has_little_cached() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, _server, _) =
+        fixture_geometry(&t, false, 0, 16, 1024 * 1024, 32).await;
+    let parent = vfs.db().item(item.parent.unwrap()).await.unwrap().unwrap();
+    let mut scanned = Item::child(&parent, "scanned-file.mkv", ItemKind::NzbFile).unwrap();
+    scanned.size = item.size;
+    let scanned_blob = BlobId::new();
+    scanned.meta_blob = Some(scanned_blob);
+    let metadata = vfs
+        .db()
+        .blob(item.meta_blob.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    vfs.db()
+        .insert(&[scanned.clone()], &[(scanned_blob, &metadata)])
+        .await
+        .unwrap();
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    let open = async |file: &Item, client: &str| {
+        let mut reader = vfs
+            .open(
+                &Node::Item(file.clone()),
+                Origin {
+                    delivery: Delivery::WebDav,
+                    client: client.into(),
+                    player: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        reader.read_exact(&mut [0]).await.unwrap();
+        reader
+    };
+    let yields = |file: &Item| {
+        vfs.sessions()
+            .open()
+            .iter()
+            .filter(|s| s.item == file.id)
+            .map(|s| s.watch().yields())
+            .collect::<Vec<_>>()
+    };
+    let _player = open(&item, "fixture-player").await;
+    let _scan = open(&scanned, "fixture-scan").await;
+    queue.protect_playback(&settings()).await.unwrap();
+    assert_eq!(
+        yields(&scanned),
+        [false],
+        "nothing says which one is watched"
+    );
+
+    let end = item.size.unwrap();
+    queue
+        .enqueue(item.id, &[Range { start: 0, end }], 90, Uuid::new_v4())
+        .await
+        .unwrap();
+    queue.protect_playback(&settings()).await.unwrap();
+    assert_eq!(yields(&item), [false]);
+    assert_eq!(yields(&scanned), [true]);
+    let _reopened = open(&scanned, "fixture-scan").await;
+    assert_eq!(yields(&scanned), [true, true], "a reopened scan as well");
+
+    let off = WarmSettings {
+        enabled: false,
+        ..settings()
+    };
+    queue.protect_playback(&off).await.unwrap();
+    assert_eq!(yields(&scanned), [false, false], "no lead grows then");
+
+    queue.protect_playback(&settings()).await.unwrap();
+    assert_eq!(yields(&scanned), [true, true]);
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key).unwrap();
+    for (block, data) in corpus.data.chunks(BLOCK_BYTES).enumerate() {
+        let data = bytes::Bytes::copy_from_slice(data);
+        assert!(cache.put(&lease, block as u64, data).await.unwrap());
+    }
+    queue.protect_playback(&settings()).await.unwrap();
+    assert_eq!(yields(&scanned), [false, false], "the film is safe");
+}
+
 /// A second request can answer for a slow provider, whose own reply then arrives much
 /// later. The turns after it must not wait for that.
 #[tokio::test]

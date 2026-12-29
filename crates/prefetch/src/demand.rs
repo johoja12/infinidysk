@@ -90,7 +90,7 @@ impl Demand {
         self.playing_until = Some(until);
     }
 
-    fn playing(&self, item: ItemId, now: Instant) -> bool {
+    pub(super) fn playing(&self, item: ItemId, now: Instant) -> bool {
         self.playing_until.is_some_and(|until| now < until) && self.playing.contains(&item)
     }
 

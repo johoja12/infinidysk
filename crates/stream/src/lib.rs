@@ -38,6 +38,9 @@ pub use gaps::Gaps;
 
 /// Least segments fetched ahead for large-segment initial sizing.
 const MIN_INITIAL_AHEAD: usize = 8;
+/// Segments a reader keeps in flight while a file someone is watching needs the
+/// providers: enough to keep moving, too few to take a real share.
+const YIELD_AHEAD: usize = 4;
 /// Opening read-ahead byte floor for `< RAMP_SEGMENT_BYTES` segments on open-ended reads.
 /// Covers a 2 s playback startup buffer at 25 Mbps (6.25 MB) plus worst-case intra-segment
 /// start alignment in a single wave, while keeping cold probes and short seeks well below
@@ -1054,6 +1057,15 @@ impl SegmentReader {
                 },
             );
         }
+        let window = self.playback_ahead();
+        if self.watch.as_ref().is_some_and(|watch| watch.yields()) {
+            window.min(YIELD_AHEAD)
+        } else {
+            window
+        }
+    }
+
+    fn playback_ahead(&self) -> usize {
         if self.bounded {
             return self.prefetch;
         }
@@ -2669,6 +2681,32 @@ mod tests {
             "large ones are bounded by bytes"
         );
         assert_eq!(warm_ramp(100_000_000, 0), 1);
+    }
+
+    #[test]
+    fn a_yielding_reader_keeps_a_small_window_until_it_may_grow_again() {
+        let layout = Arc::new(Layout::new(vec![
+            Segment {
+                message_id: "large@test".into(),
+                size: 700_000,
+                expect: None,
+                trusted: true,
+            };
+            200
+        ]));
+        let watch = Arc::new(Watch::default());
+        let mut reader = SegmentReader::new(Arc::new(Client::new([])), layout, 80)
+            .with_prewarm(false)
+            .with_watch(Arc::clone(&watch));
+        reader.align(0);
+        reader.consumed_bytes = 80_000_000;
+        assert_eq!(reader.ahead(), 80);
+        watch.set_yields(true);
+        assert_eq!(reader.ahead(), YIELD_AHEAD);
+        reader.set_end(100_000_000);
+        assert_eq!(reader.ahead(), YIELD_AHEAD, "a bounded read yields too");
+        watch.set_yields(false);
+        assert_eq!(reader.ahead(), 80);
     }
 
     #[test]
