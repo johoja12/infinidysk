@@ -52,6 +52,10 @@ const THIN_PLAYBACK_LEAD: u64 = 16 * BLOCK;
 /// Other work still gets a block this often while the lead stays thin.
 const THIN_LEAD_OTHER_WORK_MS: i64 = 30_000;
 const WARM_DRAIN_GRACE: Duration = Duration::from_millis(200);
+/// Late replies a new turn may start with. When a second request has answered for a slow
+/// provider, its own reply can take many seconds more, and must not stop all warming. A
+/// cancelled window leaves more than this and still drains first.
+const WARM_STRAGGLERS: usize = 8;
 const WARM_DRAIN_POLL: Duration = Duration::from_millis(20);
 const PLAYBACK_REOPEN_GRACE: Duration = Duration::from_secs(2);
 // A buffered client can keep playing for tens of seconds after its origin
@@ -1302,11 +1306,11 @@ impl Queue {
         {
             return Ok(false);
         }
-        if mode != WarmingMode::Idle && !self.vfs.warming_drained() {
+        if mode != WarmingMode::Idle && self.vfs.warming_outstanding() > WARM_STRAGGLERS {
             // Short drains between windows should not pay the worker's full idle
-            // delay. Keep admission closed until every old ticket is released.
+            // delay. Keep admission closed until nearly every old ticket is released.
             let drained = tokio::time::timeout(WARM_DRAIN_GRACE, async {
-                while !self.vfs.warming_drained() {
+                while self.vfs.warming_outstanding() > WARM_STRAGGLERS {
                     tokio::time::sleep(WARM_DRAIN_POLL).await;
                 }
             })

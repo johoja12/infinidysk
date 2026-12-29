@@ -1287,6 +1287,59 @@ async fn a_wait_on_another_file_keeps_the_articles_a_lead_already_asked_for() {
     scan.await.unwrap();
 }
 
+/// A second request can answer for a slow provider, whose own reply then arrives much
+/// later. The turns after it must not wait for that.
+#[tokio::test]
+async fn one_late_reply_does_not_stop_the_next_lead_turns() {
+    let t = Temp::new();
+    let (vfs, item, cache, corpus, server, _) =
+        fixture_geometry(&t, false, 0, 48, 1024 * 1024, 32).await;
+    let key = vfs.cache_key(&item).await.unwrap();
+    let lease = cache.lease(key.clone()).unwrap();
+    assert!(
+        cache
+            .put(
+                &lease,
+                0,
+                bytes::Bytes::copy_from_slice(&corpus.data[..BLOCK_BYTES])
+            )
+            .await
+            .unwrap()
+    );
+    let queue = Queue::load(vfs.db().clone(), Arc::clone(&vfs))
+        .await
+        .unwrap();
+    enqueue(&queue, &item).await;
+    let mut player = vfs
+        .open(
+            &Node::Item(item.clone()),
+            Origin {
+                delivery: Delivery::WebDav,
+                client: "fixture-player".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    player.read_exact(&mut [0]).await.unwrap();
+
+    let (asked, release) = server.hold_article(&corpus.articles[4].message_id);
+    let turn = {
+        let queue = Arc::clone(&queue);
+        tokio::spawn(async move { queue.tick(&settings()).await })
+    };
+    asked.await.unwrap();
+    // The held reply never comes, so only a second request can finish this turn.
+    assert!(turn.await.unwrap().unwrap());
+    assert_eq!(vfs.warming_outstanding(), 1, "the late reply is still due");
+    for block in 2..5 {
+        assert!(queue.tick(&settings()).await.unwrap(), "turn for {block}");
+        assert!(cached(&cache, &key, block).await, "block {block}");
+    }
+    drop(release);
+}
+
 /// A scan keeps an unrelated handle open while the player empties its own buffer.
 #[tokio::test]
 async fn another_reader_does_not_take_the_lead_from_buffered_playback() {

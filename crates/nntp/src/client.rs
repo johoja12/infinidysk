@@ -5827,10 +5827,11 @@ impl Client {
 
     /// Includes abandoned warming replies until the transport releases their tickets.
     #[must_use]
-    pub fn warming_drained(&self) -> bool {
+    pub fn warming_outstanding(&self) -> usize {
         self.snapshot()
             .iter()
-            .all(|entry| entry.provider.pool.warming_count() == 0)
+            .map(|entry| entry.provider.pool.warming_count())
+            .sum()
     }
 
     fn warming_capacity(&self, pressure_lane: PermitLane) -> WarmingCapacity {
