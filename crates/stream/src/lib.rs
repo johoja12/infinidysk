@@ -1799,19 +1799,17 @@ impl SegmentReader {
         } else if ineligible || is_due || slow_outlier {
             now + HEDGE_RECHECK
         } else {
-            let wait_for = if later_finished && !pacing {
-                threshold
-                    .saturating_sub(stalled_for)
-                    .min(delay.saturating_sub(wire_elapsed))
-                    // More of the window may arrive meanwhile.
-                    .min(
-                        MIN_HEDGE_DELAY
-                            .saturating_sub(wire_elapsed)
-                            .max(HEDGE_RECHECK),
-                    )
-            } else {
-                threshold.saturating_sub(stalled_for)
-            };
+            let mut wait_for = threshold.saturating_sub(stalled_for);
+            if !pacing {
+                if later_finished {
+                    wait_for = wait_for.min(delay.saturating_sub(wire_elapsed));
+                }
+                if !shared_warm {
+                    // Nothing wakes this reader when its neighbours arrive.
+                    let overtaken_from = MIN_HEDGE_DELAY.saturating_sub(wire_elapsed);
+                    wait_for = wait_for.min(overtaken_from.max(HEDGE_RECHECK));
+                }
+            }
             now + wait_for
         };
         let recheck = self

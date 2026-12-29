@@ -905,16 +905,23 @@ async fn a_head_overtaken_by_its_neighbours_is_hedged_before_twice_the_median() 
         let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
             .await
             .unwrap();
+        let hold = |n: usize| server.hold_article(&corpus.articles[n].message_id);
         // The head is stuck, and so is everything in the window past its neighbours.
-        let held: Vec<_> = std::iter::once(1)
-            .chain(8..40)
-            .map(|n| server.hold_article(&corpus.articles[n].message_id))
-            .collect();
+        let held: Vec<_> = std::iter::once(1).chain(8..40).map(hold).collect();
+        let neighbours: Vec<_> = (2..8).map(hold).collect();
         let (client, layout) = setup_sized(&corpus, &[&server], Duration::from_secs(5), 48);
         let trace = Arc::new(Trace::new(10_000));
         let mut reader = SegmentReader::new(client, layout, window).with_trace(Arc::clone(&trace));
         let mut data = vec![0; 2 * ARTICLE_SIZE];
-        reader.read_exact(&mut data).await.unwrap();
+        let (first, second) = data.split_at_mut(ARTICLE_SIZE);
+        reader.read_exact(first).await.unwrap();
+        // They arrive once the reader already waits for the head.
+        let arrive = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(neighbours);
+        };
+        let (read, ()) = tokio::join!(reader.read_exact(second), arrive);
+        read.unwrap();
         assert!(data == corpus.data[..data.len()]);
         let hedged = trace
             .records()
